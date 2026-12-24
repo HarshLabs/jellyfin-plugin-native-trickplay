@@ -78,8 +78,9 @@ modes, all the configuration knobs), read
 
 ## Compatibility
 
-- **Jellyfin:** 10.11.x (target ABI `10.11.0.0`)
-- **Runtime:** .NET 9 (matches Jellyfin 10.11)
+- **Jellyfin:** 10.11.x and 12.x (target ABI `10.11.0.0`; the same build is
+  tested on stock 10.11.8 and 12.4 Docker images)
+- **Runtime:** .NET 9 build; runs on Jellyfin 10.11 (.NET 9) and 12 (.NET 10)
 - **FFmpeg:** any reasonably recent build (uses `-skip_frame`,
   `+frag_keyframe`, libx264)
 - **Clients:** any AVPlayer-based client (Apple TV / iOS / iPadOS /
@@ -97,6 +98,15 @@ dotnet build Jellyfin.Plugin.NativeTrickplay/Jellyfin.Plugin.NativeTrickplay.csp
 
 Or use the included `build.sh` to build, package, and drop into a local
 Jellyfin install (macOS path baked in — adjust for your OS).
+
+Tests:
+
+```sh
+dotnet test Jellyfin.Plugin.NativeTrickplay.Tests
+```
+
+They need only the .NET SDK: ffmpeg and ffprobe are replaced by small shell
+scripts, so they run on macOS and Linux.
 
 ## License
 

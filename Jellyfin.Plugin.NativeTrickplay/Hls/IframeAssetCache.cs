@@ -947,6 +947,9 @@ public sealed class IframeAssetCache
             if (File.Exists(Path.Combine(root, item.Id.ToString("N"), ".source-mtime"))) continue;
             try
             {
+                // An unreachable file has no mtime to match on (.NET would
+                // report 1601-01-01 for it).
+                if (!File.Exists(item.Path)) continue;
                 candidates.Add((item, File.GetLastWriteTimeUtc(item.Path).Ticks));
             }
             catch (IOException) { }
