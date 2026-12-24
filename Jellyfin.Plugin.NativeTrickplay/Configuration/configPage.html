@@ -976,9 +976,16 @@
         document.querySelector('#ntpSaveBtn').addEventListener('click', function () {
             ApiClient.getPluginConfiguration(pluginId).then(function (cfg) {
                 cfg.Enabled = document.querySelector('#Enabled').checked;
-                cfg.IframeWidth = parseInt(document.querySelector('#IframeWidth').value, 10);
-                cfg.IframeCrf = parseInt(document.querySelector('#IframeCrf').value, 10);
-                cfg.IframeIntervalSeconds = parseFloat(document.querySelector('#IframeIntervalSeconds').value);
+                // Keep saved values inside what the encoder accepts (x264 needs an
+                // even height; an empty box must not become NaN). The server
+                // guards the same limits when it reads them.
+                var ntpNum = function (id, lo, hi, dflt, parse) {
+                    var v = (parse || parseInt)(document.querySelector(id).value, 10);
+                    return isNaN(v) ? dflt : Math.max(lo, Math.min(hi, v));
+                };
+                cfg.IframeWidth = Math.floor(ntpNum('#IframeWidth', 160, 1920, 320) / 2) * 2;
+                cfg.IframeCrf = ntpNum('#IframeCrf', 18, 40, 32);
+                cfg.IframeIntervalSeconds = ntpNum('#IframeIntervalSeconds', 1, 60, 2, parseFloat);
                 cfg.IframePreset = document.querySelector('#IframePreset').value || 'ultrafast';
                 cfg.MaxConcurrentGenerations = Math.max(1, Math.min(16, parseInt(document.querySelector('#MaxConcurrentGenerations').value, 10) || 1));
                 // Threads cap: clamp to [0, 32]; 0 means "let ffmpeg auto-pick".
@@ -992,8 +999,8 @@
                 cfg.EnableGpuTonemap = document.querySelector('#EnableGpuTonemap').checked;
                 cfg.CacheDirectory = (document.querySelector('#CacheDirectory').value || '').trim();
                 cfg.PruneOrphans = document.querySelector('#PruneOrphans').checked;
-                cfg.MaxAgeDays = parseInt(document.querySelector('#MaxAgeDays').value, 10);
-                cfg.MaxCacheGigabytes = parseInt(document.querySelector('#MaxCacheGigabytes').value, 10);
+                cfg.MaxAgeDays = ntpNum('#MaxAgeDays', 0, 3650, 90);
+                cfg.MaxCacheGigabytes = ntpNum('#MaxCacheGigabytes', 0, 10240, 0);
                 ApiClient.updatePluginConfiguration(pluginId, cfg).then(Dashboard.processPluginConfigurationUpdateResult);
             });
         });
@@ -1690,7 +1697,9 @@
         function ntpWireItemRowButtons(scope) {
             scope.querySelectorAll('.ntpRowGenerate:not([data-wired])').forEach(function (b) {
                 b.setAttribute('data-wired', '1');
-                b.addEventListener('click', function () { ntpAct('Generate', [b.dataset.id], b); });
+                // The row button reads "Regenerate" on a cached item: ask the server
+                // to encode again (Force), not to skip it as already cached.
+                b.addEventListener('click', function () { ntpAct('Generate', [b.dataset.id], b, b.textContent.trim() === 'Regenerate'); });
             });
             scope.querySelectorAll('.ntpRowEvict:not([data-wired])').forEach(function (b) {
                 b.setAttribute('data-wired', '1');
@@ -1880,7 +1889,7 @@
             });
         }
 
-        function ntpAct(verb, ids, btn) {
+        function ntpAct(verb, ids, btn, force) {
             if (!ids || ids.length === 0) {
                 ntpToast('Select at least one item first.', 'warning');
                 return Promise.resolve();
@@ -1902,7 +1911,7 @@
                 return ntpFetch(verb, {
                     type: 'POST',
                     contentType: 'application/json',
-                    data: JSON.stringify({ ItemIds: ids })
+                    data: JSON.stringify({ ItemIds: ids, Force: !!force })
                 });
             }).then(function (r) {
                 var n = r.Queued || 0;

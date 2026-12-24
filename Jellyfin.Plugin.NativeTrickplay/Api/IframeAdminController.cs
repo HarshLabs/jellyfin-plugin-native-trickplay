@@ -321,7 +321,10 @@ public sealed class IframeAdminController : ControllerBase
                 skipped++;
                 continue;
             }
-            _cache.Warmup(id);
+            // An explicit request: ignore the failure back-off. Force is the
+            // dashboard's "Regenerate": encode again although a valid entry
+            // exists (it keeps serving until the new one replaces it).
+            _cache.Warmup(id, isPriority: false, byAdmin: true, regenerate: req.Force);
             queued++;
         }
         _logger.LogInformation(
@@ -416,7 +419,7 @@ public sealed class IframeAdminController : ControllerBase
         foreach (var item in items)
         {
             if (item.IsFolder) { skipped++; continue; }
-            _cache.Warmup(item.Id);
+            _cache.Warmup(item.Id, isPriority: false, byAdmin: true, regenerate: false);
             queued++;
         }
         _logger.LogInformation(
@@ -468,7 +471,7 @@ public sealed class IframeAdminController : ControllerBase
         foreach (var item in items)
         {
             if (item.IsFolder || string.IsNullOrEmpty(item.Path)) continue;
-            _cache.Warmup(item.Id);
+            _cache.Warmup(item.Id, isPriority: false, byAdmin: true, regenerate: false);
             queued++;
         }
         _logger.LogInformation(
@@ -632,7 +635,7 @@ public sealed class IframeAdminController : ControllerBase
         Guid Id, string Name, string Type, string? SeriesName,
         int? SeasonNumber, int? EpisodeNumber, long? RunTimeTicks,
         bool Cached, long? CacheSizeBytes);
-    public sealed record ItemIdsRequest(List<Guid> ItemIds);
+    public sealed record ItemIdsRequest(List<Guid> ItemIds, bool Force = false);
     public sealed record LibraryRequest(Guid LibraryId);
     // Mirror of the /Items query params — used by GenerateMatching / EvictMatching
     // so the dashboard can act on every item matching a search/filter without
