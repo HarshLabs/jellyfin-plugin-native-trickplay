@@ -347,6 +347,37 @@ public sealed class NewBehaviourTests : IDisposable
         Assert.Equal(lowered, result);
     }
 
+    // ---- H.264 High 10: the profile Jellyfin's playlist cannot name ----
+
+    private static MediaBrowser.Model.Entities.MediaStream Stream(string profile, int depth, double level = 40, int? bitrate = 5_000_000) =>
+        new() { Type = MediaBrowser.Model.Entities.MediaStreamType.Video, Codec = "h264", Profile = profile, BitDepth = depth, Level = level, BitRate = bitrate, Width = 1920, Height = 1080 };
+
+    private static Microsoft.AspNetCore.Http.IQueryCollection Query(string query) =>
+        new Microsoft.AspNetCore.Http.QueryCollection(Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(query));
+
+    [Theory]
+    // A copied High 10 stream keeps the exact declaration 1.1.55 introduced.
+    [InlineData("High 10", 10, "avc1.424028,ec-3", "videoCodec=hevc,h264&videoBitRate=250000000&allowVideoStreamCopy=true", "avc1.6E0028,ec-3")]
+    [InlineData("High 4:2:2", 10, "avc1.424028,ec-3", "videoCodec=h264", "avc1.7A0028,ec-3")]
+    // Jellyfin converts it (another codec, a named profile, or the request rules a copy out): Jellyfin's string stands.
+    [InlineData("High 10", 10, "hvc1.1.4.L120.B0,ec-3", "videoCodec=hevc,h264", "hvc1.1.4.L120.B0,ec-3")]
+    [InlineData("High 10", 10, "avc1.640029,ec-3", "videoCodec=h264&h264-profile=high", "avc1.640029,ec-3")]
+    [InlineData("High 10", 10, "avc1.424028,ec-3", "videoCodec=h264&allowVideoStreamCopy=false", "avc1.424028,ec-3")]
+    [InlineData("High 10", 10, "avc1.424028,ec-3", "videoCodec=h264&videoBitRate=4000000", "avc1.424028,ec-3")]
+    [InlineData("High 10", 10, "avc1.424028,ec-3", "videoCodec=h264&MaxWidth=1280", "avc1.424028,ec-3")]
+    [InlineData("High 10", 10, "avc1.424028,ec-3", "videoCodec=h264&h264-videobitdepth=8", "avc1.424028,ec-3")]
+    // Not understood (the level is not the source's): no declaration at all.
+    [InlineData("High 10", 10, "avc1.424029,ec-3", "videoCodec=h264", null)]
+    // Profiles Jellyfin names are never touched.
+    [InlineData("High", 8, "avc1.640028,ec-3", "videoCodec=h264", "avc1.640028,ec-3")]
+    [InlineData("Constrained Baseline", 8, "avc1.424028,mp4a.40.2", "videoCodec=h264", "avc1.424028,mp4a.40.2")]
+    public void High_10_is_declared_exactly_only_when_it_is_the_copied_source(string profile, int depth, string jellyfin, string query, string? expected) =>
+        Assert.Equal(expected, H264Exotic.Refine(jellyfin, Stream(profile, depth), Query(query)));
+
+    [Fact]
+    public void An_unknown_source_bit_rate_with_a_bit_rate_limit_is_a_conversion() =>
+        Assert.Equal("avc1.424028,fLaC", H264Exotic.Refine("avc1.424028,fLaC", Stream("High 10", 10, bitrate: null), Query("videoCodec=h264&videoBitRate=250000000")));
+
     // ---- B12 ----
 
     [Theory]

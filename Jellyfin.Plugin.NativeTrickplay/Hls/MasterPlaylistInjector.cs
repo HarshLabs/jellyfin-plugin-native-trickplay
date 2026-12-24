@@ -529,6 +529,17 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
             return null;
         }
 
+        // One profile family Jellyfin's playlist cannot name: see H264Exotic.
+        var sourceVideo = played.GetMediaStreams()?.FirstOrDefault(s => s.Type == MediaStreamType.Video);
+        var codecs = H264Exotic.Refine(declared.Codecs, sourceVideo, req.Query);
+        if (codecs is null)
+        {
+            _logger.LogInformation(
+                "[NativeTrickplay] TryWrapAsMaster: cannot tell whether {ItemId} ({Profile}) is copied or converted — passing main.m3u8 through unchanged",
+                itemId, sourceVideo?.Profile);
+            return null;
+        }
+
         var origQs = req.QueryString.Value ?? string.Empty;
         var innerQs = AppendQueryParam(origQs, SkipMarker, "1");
 
@@ -562,7 +573,7 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
         sb.AppendLine("#EXT-X-VERSION:6");
 
         var mediaUri = "main.m3u8" + innerQs;
-        AppendStreamInf(sb, bandwidth, avgBandwidth, declared, declared.Codecs, mediaUri);
+        AppendStreamInf(sb, bandwidth, avgBandwidth, declared, codecs, mediaUri);
 
         // Apple TV refuses a variant whose CODECS declares an HEVC level above 5.0
         // (e.g. hvc1.1.6.L186.B0 from a 1080p24 x265 encode stamped "level 6.2"),
@@ -575,7 +586,7 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
         // media playlist. Mirror it. Devices that accept the true level pick the
         // first line; devices that reject it fall through to the second instead of
         // to the I-frames.
-        if (PlaylistText.TryLowerHevcLevel(declared.Codecs, HevcLevelFallback, out var fallbackCodecs, out var level))
+        if (PlaylistText.TryLowerHevcLevel(codecs, HevcLevelFallback, out var fallbackCodecs, out var level))
         {
             AppendStreamInf(sb, bandwidth, avgBandwidth, declared, fallbackCodecs, mediaUri);
             _logger.LogInformation(
@@ -588,7 +599,7 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
 
         _logger.LogDebug(
             "[NativeTrickplay] TryWrapAsMaster: built synthetic master for {ItemId} (primary CODECS=\"{Codecs}\")",
-            itemId, declared.Codecs);
+            itemId, codecs);
         return sb.ToString();
     }
 
