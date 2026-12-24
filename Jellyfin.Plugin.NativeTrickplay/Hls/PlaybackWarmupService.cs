@@ -73,19 +73,23 @@ public sealed class PlaybackWarmupService : IHostedService, IDisposable
         if (e.Item is not Video) return;     // skip audio, photos, etc.
         if (e.Item.Path is null) return;     // virtual / live tv items
 
+        // The version being played (a movie with several versions reports
+        // the primary item plus the version's MediaSourceId).
+        var played = _cache.ResolvePlayedItem(e.Item.Id, e.MediaSourceId) ?? e.Item;
+
         // Skip the deferred encode entirely if the asset is already cached —
         // there's nothing to warm up, and we don't want to log a misleading
         // "queued in 30s" line for a cache hit.
-        if (_cache.IsCached(e.Item.Id))
+        if (_cache.IsCached(played.Id))
         {
             _logger.LogDebug(
                 "[NativeTrickplay] warmup skipped for {Id} ({Name}) — already cached",
-                e.Item.Id, e.Item.Name);
+                played.Id, played.Name);
             return;
         }
 
-        var itemId = e.Item.Id;
-        var name = e.Item.Name ?? "(unnamed)";
+        var itemId = played.Id;
+        var name = played.Name ?? "(unnamed)";
         var delay = GetWarmupDelay();
         _logger.LogInformation(
             "[NativeTrickplay] warmup scheduled for {Id} ({Name}) — deferred {Delay}s so it doesn't compete with Jellyfin's segment ffmpeg startup",

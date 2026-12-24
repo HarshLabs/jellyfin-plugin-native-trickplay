@@ -33,10 +33,16 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
         _logger = logger;
     }
 
+    /// <summary>Days an entry must have been without a library item before it is deleted.</summary>
+    internal const int OrphanGraceDays = 7;
+
+    /// <summary>Up to this many replaced-source entries are always evicted, whatever their share.</summary>
+    internal const int SourceChangedFloor = 10;
+
     public string Name => "Prune Native Trickplay Cache";
     public string Key => "PruneNativeTrickplayCache";
     public string Description =>
-        "Removes I-frame cache entries for items no longer in the library, items not "
+        "Removes I-frame cache entries for items that left the library a week or more ago, items not "
         + "scrubbed in a configurable number of days, and (optionally) the least-recently-"
         + "used entries when total cache size exceeds a configured cap.";
     public string Category => "Native Trickplay";
@@ -90,26 +96,34 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
         int stale = 0, orphans = 0, aged = 0, capped = 0;
         long staleBytes = 0, orphanBytes = 0, agedBytes = 0, cappedBytes = 0;
 
-        // Phase 0: stale-encoder / corrupt-cache eviction. After any encoder
-        // pipeline change (encoder tag bump in IframeFormat.cs, source file
-        // mtime change, half-written cache from a crashed encode, etc.),
-        // TryGetCached returns null for the entry — meaning playback would
-        // silently re-encode anyway, but the broken files keep wasting disk
-        // space until the next pre-gen sweeps in. Evicting them up-front lets
-        // the user see disk space drop and regenerate cleanly.
+        // Phase 0: entries that can no longer be served — produced by an
+        // older encoder pipeline, damaged, left half-written, or made from a
+        // source file that has since been replaced. Playback would re-encode
+        // them anyway; evicting frees the space now.
+        //
+        // An entry whose source file cannot be reached is NOT in this set
+        // (GetCacheState keeps it valid): an offline mount must never empty
+        // the cache.
         //
         // TryEvict is in-flight-aware (it skips items currently being
         // encoded), so concurrent regeneration is safe.
+        var sourceChanged = new List<CacheEntry>();
         for (int i = 0; i < snapshot.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
             var entry = snapshot[i];
-            // Item still in library AND TryGetCached returns non-null = healthy.
-            // If item is gone, Phase 1 will pick it up. We only act on
-            // "still in library but cache invalid" here.
+            // Item gone: Phase 1 handles it.
             if (_libraryManager.GetItemById(entry.ItemId) is null) continue;
-            if (_cache.IsCached(entry.ItemId)) continue;
+            _cache.ClearOrphaned(entry);
+
+            var state = _cache.GetCacheState(entry.ItemId);
+            if (state == CacheState.Valid) continue;
+            if (state == CacheState.SourceChanged)
+            {
+                sourceChanged.Add(entry);
+                continue;
+            }
 
             if (_cache.TryEvict(entry.ItemId))
             {
@@ -118,30 +132,72 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
                 staleBytes += entry.SizeBytes;
             }
         }
+
+        // Safety stop. A handful of replaced files per night is normal. A
+        // large share of the library "changing" at once is far more likely a
+        // mount that now shows different timestamps (restored backup, moved
+        // storage, a share mounted with other options) than real edits — and
+        // deleting on that signal would cost days of re-encoding. Leave them:
+        // they are not served while stale, and each is overwritten in place
+        // when it is next encoded. (An encoder change is handled above and is
+        // not limited: there every entry really is obsolete.)
+        if (sourceChanged.Count > Math.Max(SourceChangedFloor, snapshot.Count / 4))
+        {
+            _logger.LogWarning(
+                "[NativeTrickplay] phase 0: {Count} of {Total} entries report a changed source file at once — keeping them. "
+                + "If the media was really replaced they are re-encoded as they are played or pre-generated.",
+                sourceChanged.Count, snapshot.Count);
+        }
+        else
+        {
+            foreach (var entry in sourceChanged)
+            {
+                if (_cache.TryEvict(entry.ItemId))
+                {
+                    evicted.Add(entry.ItemId);
+                    stale++;
+                    staleBytes += entry.SizeBytes;
+                }
+            }
+        }
         _logger.LogInformation(
-            "[NativeTrickplay] phase 0 (stale encoder / corrupt): evicted {Count} ({SizeMb} MB)",
+            "[NativeTrickplay] phase 0 (stale encoder / corrupt / replaced source): evicted {Count} ({SizeMb} MB)",
             stale, staleBytes / (1024 * 1024));
 
-        // Phase 1: orphan removal — fast, no policy knobs (you almost never want to keep them).
+        // Phase 1: orphan removal, after a grace period. Jellyfin removes the
+        // items of files that disappear from a library folder that is still
+        // partly reachable (one disk of a pool unmounted), and brings them
+        // back under the same ids when the files return; their entries are
+        // valid again at that moment. So an entry must have been an orphan
+        // for OrphanGraceDays before it is deleted.
         if (cfg.PruneOrphans)
         {
+            var graceCutoff = DateTime.UtcNow - TimeSpan.FromDays(OrphanGraceDays);
+            int waiting = 0;
             for (int i = 0; i < snapshot.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
                 var entry = snapshot[i];
-                if (_libraryManager.GetItemById(entry.ItemId) is null
-                    && _cache.TryEvict(entry.ItemId))
+                if (_libraryManager.GetItemById(entry.ItemId) is null)
                 {
-                    evicted.Add(entry.ItemId);
-                    orphans++;
-                    orphanBytes += entry.SizeBytes;
+                    if (_cache.OrphanedSince(entry) > graceCutoff)
+                    {
+                        waiting++;
+                    }
+                    else if (_cache.TryEvict(entry.ItemId))
+                    {
+                        evicted.Add(entry.ItemId);
+                        orphans++;
+                        orphanBytes += entry.SizeBytes;
+                    }
                 }
                 progress.Report(33.0 * (i + 1) / snapshot.Count);
             }
             _logger.LogInformation(
-                "[NativeTrickplay] phase 1 (orphans): evicted {Count} ({SizeMb} MB)",
-                orphans, orphanBytes / (1024 * 1024));
+                "[NativeTrickplay] phase 1 (orphans): evicted {Count} ({SizeMb} MB); {Waiting} more are kept until they have been orphaned for {Days} days",
+                orphans, orphanBytes / (1024 * 1024), waiting, OrphanGraceDays);
+            _cache.ForgetFailuresOfRemovedItems();
         }
         else
         {

@@ -24,12 +24,48 @@ public sealed record IframeAsset(string PlaylistTemplate, string SegmentPath);
 
 public sealed record CacheEntry(Guid ItemId, string Directory, long SizeBytes, DateTime LastAccessUtc, bool IsComplete);
 
+/// <summary>Why a cache entry is or is not usable.</summary>
+public enum CacheState
+{
+    /// <summary>No finished entry (never encoded, or interrupted).</summary>
+    Missing,
+    /// <summary>Usable.</summary>
+    Valid,
+    /// <summary>The source file's mtime differs from the one recorded at encode time.</summary>
+    SourceChanged,
+    /// <summary>Produced by an older encoder pipeline.</summary>
+    EncoderChanged,
+    /// <summary>Stamp unreadable, or playlist and segment file disagree.</summary>
+    Corrupt,
+}
+
 /// <summary>
 /// Outcome of an orphan-reclaim pass. Orphans = complete cache entries whose
 /// directory GUID no longer resolves to a library item; Relinked = how many of
 /// those were matched to a current item and renamed to its id.
 /// </summary>
 public sealed record ReclaimResult(int Orphans, int Relinked);
+
+/// <summary>The item failed to encode earlier and is waiting out its back-off.</summary>
+public sealed class EncodeBackoffException : Exception
+{
+    public EncodeBackoffException(DateTime retryAfterUtc)
+        : base($"an earlier encode failed; next automatic attempt after {retryAfterUtc:u}")
+    {
+        RetryAfterUtc = retryAfterUtc;
+    }
+
+    public DateTime RetryAfterUtc { get; }
+}
+
+/// <summary>The item's source file cannot be reached right now (mount offline).</summary>
+public sealed class SourceUnreachableException : IOException
+{
+    public SourceUnreachableException(string path)
+        : base($"source file is not reachable: {path}")
+    {
+    }
+}
 
 /// <summary>
 /// Snapshot of an in-flight generation, exposed to the dashboard for the
@@ -244,8 +280,7 @@ public sealed class IframeAssetCache
             }
             tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             node = new WaitNode(priority, tcs, itemId, Interlocked.Increment(ref _waitSequence));
-            _waitQueue.Add(node);
-            ReorderQueueLocked();
+            InsertWaiterLocked(node);
         }
         using var reg = ct.Register(() =>
         {
@@ -269,6 +304,15 @@ public sealed class IframeAssetCache
             TaskCompletionSource<bool>? hand = null;
             lock (_slotLock)
             {
+                // "Concurrent encodes" was lowered while encodes were running:
+                // the counter is negative by the number of slots to retire.
+                // Retire this one instead of handing it to the next waiter,
+                // or a shrink never takes effect while a queue exists.
+                if (_slotsAvailable < 0)
+                {
+                    _slotsAvailable++;
+                    return;
+                }
                 // Pick the highest-priority, oldest-sequence waiter that
                 // hasn't been canceled. Skip any canceled stragglers.
                 while (_waitQueue.Count > 0)
@@ -310,8 +354,8 @@ public sealed class IframeAssetCache
                 var w = _waitQueue[i];
                 if (w.ItemId == itemId && w.Priority < newPriority)
                 {
-                    _waitQueue[i] = w with { Priority = newPriority };
-                    ReorderQueueLocked();
+                    _waitQueue.RemoveAt(i);
+                    InsertWaiterLocked(w with { Priority = newPriority });
                     _logger.LogInformation(
                         "[NativeTrickplay] queue: promoted {ItemId} to priority {Priority}",
                         itemId, newPriority);
@@ -321,16 +365,25 @@ public sealed class IframeAssetCache
         }
     }
 
-    private void ReorderQueueLocked()
+    /// <summary>
+    /// Keep the wait queue ordered by descending priority, then ascending
+    /// sequence (submission order). Binary-search insert: a bulk "generate
+    /// library" queues tens of thousands of waiters, and re-sorting the whole
+    /// list on every insert was quadratic under <see cref="_slotLock"/>.
+    /// </summary>
+    private void InsertWaiterLocked(WaitNode node)
     {
-        // Stable priority sort: descending priority, ascending sequence
-        // within the same priority so original submission order is
-        // preserved among same-priority items.
-        _waitQueue.Sort((a, b) =>
+        int lo = 0, hi = _waitQueue.Count;
+        while (lo < hi)
         {
-            var byPrio = b.Priority.CompareTo(a.Priority);
-            return byPrio != 0 ? byPrio : a.Sequence.CompareTo(b.Sequence);
-        });
+            int mid = (lo + hi) / 2;
+            var m = _waitQueue[mid];
+            bool nodeFirst = node.Priority != m.Priority
+                ? node.Priority > m.Priority
+                : node.Sequence < m.Sequence;
+            if (nodeFirst) hi = mid; else lo = mid + 1;
+        }
+        _waitQueue.Insert(lo, node);
     }
 
     /// <summary>
@@ -340,7 +393,7 @@ public sealed class IframeAssetCache
     /// we never throw from the cache root resolver because every endpoint
     /// calls it on the hot path.
     /// </summary>
-    private string GetCacheRoot()
+    internal string GetCacheRoot()
     {
         var custom = Plugin.Instance?.Configuration.CacheDirectory;
         if (!string.IsNullOrWhiteSpace(custom))
@@ -361,20 +414,15 @@ public sealed class IframeAssetCache
     }
 
     /// <summary>
-    /// Synchronous, no-side-effect check: is the asset already on disk, fresh
-    /// (mtime matches), AND encoded in the format the current source range
-    /// requires? Returns the asset or null. Used by the controller hot path
-    /// so that fully-cached items respond in &lt; 1 ms with no generation work.
+    /// Synchronous, no-side-effect check: is the asset on disk and usable?
+    /// Returns the asset or null. Used by the controller hot path.
     /// </summary>
     public IframeAsset? TryGetCached(Guid itemId)
     {
-        if (!ValidateCached(itemId, out var playlistPath, out var segmentPath)) return null;
+        if (GetCacheState(itemId, out var playlistPath, out var segmentPath) != CacheState.Valid) return null;
         try
         {
             var template = File.ReadAllText(playlistPath);
-            _logger.LogDebug(
-                "[NativeTrickplay] cache HIT for {ItemId}: playlist={PlaylistBytes}B",
-                itemId, template.Length);
             return new IframeAsset(template, segmentPath);
         }
         catch (IOException ex)
@@ -382,33 +430,46 @@ public sealed class IframeAssetCache
             _logger.LogWarning(ex, "[NativeTrickplay] cache lookup IO error for {ItemId}", itemId);
             return null;
         }
+        catch (UnauthorizedAccessException ex)
+        {
+            _logger.LogWarning(ex, "[NativeTrickplay] cache lookup access error for {ItemId}", itemId);
+            return null;
+        }
     }
 
     /// <summary>
     /// Presence-only variant of <see cref="TryGetCached"/> for callers that
-    /// need a yes/no answer, not the playlist body. TryGetCached reads the
-    /// full playlist text on every hit — harmless on the playback hot path
-    /// (one item), but the dashboard's item listing, the playlist injector's
-    /// pre-checks, and the prune task's stale scan were each paying a full
-    /// playlist read PER ITEM just to test existence: on a fully-cached
-    /// multi-thousand-item library that's hundreds of MB of file reads per
-    /// dashboard page load. Same validation semantics, no body read.
+    /// need a yes/no answer, not the playlist body (dashboard listing,
+    /// injector pre-checks, prune, warmup, the segment route).
     /// </summary>
-    public bool IsCached(Guid itemId) => ValidateCached(itemId, out _, out _);
+    public bool IsCached(Guid itemId) => GetCacheState(itemId, out _, out _) == CacheState.Valid;
+
+    /// <summary>Path of an item's segment file (whether or not it exists).</summary>
+    public string SegmentPathFor(Guid itemId) => Path.Combine(GetCacheRoot(), itemId.ToString("N"), "iframe.m4s");
+
+    /// <summary>State of one item's cache entry.</summary>
+    public CacheState GetCacheState(Guid itemId) => GetCacheState(itemId, out _, out _);
 
     /// <summary>
-    /// Shared validation core: item exists with a path, all three cache
-    /// files are present, the stamp parses, the source file's mtime still
-    /// matches, and the encoder tag matches what we'd produce today.
+    /// Shared validation core. An entry is <see cref="CacheState.Valid"/> when
+    /// its three files exist, the stamp parses, the encoder tag is current,
+    /// the playlist and segment file agree, and the source file has the mtime
+    /// recorded at encode time.
+    ///
+    /// A source file that cannot be reached (NAS asleep, drive unplugged,
+    /// Docker mount missing) is NOT a changed source: .NET reports a missing
+    /// file's mtime as 1601-01-01 without throwing, and treating that as
+    /// "modified" let the nightly prune delete every entry on that mount.
+    /// With the source unreachable we cannot prove the entry stale, so it
+    /// stays valid: nothing is evicted, nothing is re-queued.
     /// </summary>
-    private bool ValidateCached(Guid itemId, out string playlistPath, out string segmentPath)
+    private CacheState GetCacheState(Guid itemId, out string playlistPath, out string segmentPath)
     {
         playlistPath = string.Empty;
         segmentPath = string.Empty;
         if (_libraryManager.GetItemById(itemId) is not BaseItem item || string.IsNullOrEmpty(item.Path))
         {
-            _logger.LogDebug("[NativeTrickplay] cache lookup miss for {ItemId}: item not found or has no path", itemId);
-            return false;
+            return CacheState.Missing;
         }
 
         var dir = Path.Combine(GetCacheRoot(), itemId.ToString("N"));
@@ -416,58 +477,189 @@ public sealed class IframeAssetCache
         segmentPath = Path.Combine(dir, "iframe.m4s");
         var stampPath = Path.Combine(dir, ".source-mtime");
 
-        if (!File.Exists(playlistPath) || !File.Exists(segmentPath) || !File.Exists(stampPath))
-        {
-            _logger.LogDebug(
-                "[NativeTrickplay] cache lookup miss for {ItemId}: files absent (playlist={HasPlaylist} segment={HasSegment} stamp={HasStamp})",
-                itemId, File.Exists(playlistPath), File.Exists(segmentPath), File.Exists(stampPath));
-            return false;
-        }
-
         try
         {
-            var sourceMtime = File.GetLastWriteTimeUtc(item.Path);
+            var playlistInfo = new FileInfo(playlistPath);
+            var segmentInfo = new FileInfo(segmentPath);
+            if (!playlistInfo.Exists || !segmentInfo.Exists || !File.Exists(stampPath))
+            {
+                return CacheState.Missing;
+            }
+
             var stampContent = File.ReadAllText(stampPath);
             if (!ParseStamp(stampContent, out var stampedMtime, out var stampedEncoder))
             {
-                // Pre-v1.1.0 stamp files held only the raw mtime number with
-                // no encoder tag suffix. They no longer parse with the
-                // current `<ticks>:<encoder>` format. Surface this distinct
-                // from a real mtime mismatch so users debugging logs can
-                // tell "old plugin version" from "source file changed".
                 _logger.LogInformation(
-                    "[NativeTrickplay] cache invalidated for {ItemId} ({Name}): legacy/corrupt stamp file — will re-encode (raw='{Raw}')",
+                    "[NativeTrickplay] cache invalid for {ItemId} ({Name}): legacy/corrupt stamp file (raw='{Raw}')",
                     itemId, item.Name,
                     stampContent.Length > 60 ? stampContent[..60] + "…" : stampContent);
-                return false;
-            }
-            if (stampedMtime != sourceMtime.Ticks)
-            {
-                _logger.LogInformation(
-                    "[NativeTrickplay] cache invalidated for {ItemId} ({Name}): source file modified since last encode (stamp={StampMtime} source={SourceMtime})",
-                    itemId, item.Name, stampedMtime, sourceMtime.Ticks);
-                return false;
+                return CacheState.Corrupt;
             }
 
-            // Encoder must match the variant we'd produce now for this source —
-            // catches v1.0→v1.1 upgrade where HDR items have stale SDR caches,
-            // or any future format change.
             var expectedEncoder = IframeFormat.EncoderTag(IframeFormatFor(item));
             if (!string.Equals(stampedEncoder, expectedEncoder, StringComparison.Ordinal))
             {
-                _logger.LogInformation(
-                    "[NativeTrickplay] cache invalidated for {ItemId} ({Name}): encoder tag mismatch (stamp='{StampEncoder}' expected='{ExpectedEncoder}')",
+                _logger.LogDebug(
+                    "[NativeTrickplay] cache invalid for {ItemId} ({Name}): encoder tag mismatch (stamp='{StampEncoder}' expected='{ExpectedEncoder}')",
                     itemId, item.Name, stampedEncoder, expectedEncoder);
-                return false;
+                return CacheState.EncoderChanged;
             }
 
-            return true;
+            if (!PlaylistMatchesSegment(itemId, playlistInfo, segmentInfo))
+            {
+                _logger.LogWarning(
+                    "[NativeTrickplay] cache invalid for {ItemId} ({Name}): playlist and segment file do not match (truncated or damaged) — will re-encode",
+                    itemId, item.Name);
+                return CacheState.Corrupt;
+            }
+
+            if (File.Exists(item.Path))
+            {
+                var sourceMtime = File.GetLastWriteTimeUtc(item.Path);
+                if (stampedMtime != sourceMtime.Ticks)
+                {
+                    _logger.LogDebug(
+                        "[NativeTrickplay] cache invalid for {ItemId} ({Name}): source file modified since last encode (stamp={StampMtime} source={SourceMtime})",
+                        itemId, item.Name, stampedMtime, sourceMtime.Ticks);
+                    return CacheState.SourceChanged;
+                }
+            }
+
+            return CacheState.Valid;
         }
         catch (IOException ex)
         {
             _logger.LogWarning(ex, "[NativeTrickplay] cache lookup IO error for {ItemId}", itemId);
-            return false;
+            return CacheState.Missing;
         }
+        catch (UnauthorizedAccessException ex)
+        {
+            _logger.LogWarning(ex, "[NativeTrickplay] cache lookup access error for {ItemId}", itemId);
+            return CacheState.Missing;
+        }
+    }
+
+    // Verdict of the playlist-vs-segment check per entry, keyed by the
+    // identity of both files so a regenerated entry is checked again.
+    private readonly ConcurrentDictionary<Guid, (long SegmentLength, long PlaylistLength, long PlaylistTicks, bool Ok)> _integrity = new();
+
+    /// <summary>
+    /// Cheap integrity check: the playlist must be complete (ends with
+    /// EXT-X-ENDLIST) and its last byte range must lie inside the segment
+    /// file. Catches a cache directory that was copied, restored or damaged
+    /// half-way, which used to be served as "ready" with an empty or
+    /// out-of-range playlist. Reads only the playlist's tail, once per entry.
+    /// </summary>
+    private bool PlaylistMatchesSegment(Guid itemId, FileInfo playlist, FileInfo segment)
+    {
+        var key = (segment.Length, playlist.Length, playlist.LastWriteTimeUtc.Ticks);
+        if (_integrity.TryGetValue(itemId, out var memo)
+            && memo.SegmentLength == key.Item1 && memo.PlaylistLength == key.Item2 && memo.PlaylistTicks == key.Item3)
+        {
+            return memo.Ok;
+        }
+
+        bool ok = false;
+        const int TailBytes = 512;
+        using (var fs = new FileStream(playlist.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            var len = (int)Math.Min(TailBytes, fs.Length);
+            fs.Seek(-len, SeekOrigin.End);
+            var buf = new byte[len];
+            int read = 0;
+            while (read < len)
+            {
+                int n = fs.Read(buf, read, len - read);
+                if (n <= 0) break;
+                read += n;
+            }
+            ok = AssetInspector.TailIsConsistent(System.Text.Encoding.UTF8.GetString(buf, 0, read), segment.Length);
+        }
+
+        _integrity[itemId] = (key.Item1, key.Item2, key.Item3, ok);
+        return ok;
+    }
+
+    private readonly ConcurrentDictionary<Guid, (long SegmentLength, long PlaylistTicks, AssetInfo Info)> _assetInfo = new();
+
+    /// <summary>
+    /// What the encoded asset really is: frame size from its init segment and
+    /// peak bit rate from its playlist. Used for the I-FRAME-STREAM-INF line
+    /// so RESOLUTION and BANDWIDTH describe the file on disk, not the current
+    /// settings. Read once per entry, then served from memory.
+    /// </summary>
+    internal AssetInfo? GetAssetInfo(Guid itemId)
+    {
+        try
+        {
+            var dir = Path.Combine(GetCacheRoot(), itemId.ToString("N"));
+            var playlist = new FileInfo(Path.Combine(dir, "iframe.m3u8"));
+            var segment = new FileInfo(Path.Combine(dir, "iframe.m4s"));
+            if (!playlist.Exists || !segment.Exists) return null;
+            if (_assetInfo.TryGetValue(itemId, out var memo)
+                && memo.SegmentLength == segment.Length && memo.PlaylistTicks == playlist.LastWriteTimeUtc.Ticks)
+            {
+                return memo.Info;
+            }
+            var info = AssetInspector.Inspect(File.ReadAllText(playlist.FullName), segment.FullName);
+            _assetInfo[itemId] = (segment.Length, playlist.LastWriteTimeUtc.Ticks, info);
+            return info;
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>
+    /// The item whose file is actually played. A movie with several versions
+    /// is requested as <c>/Videos/{primaryId}/…?MediaSourceId={versionId}</c>;
+    /// each version is its own library item with its own file, so the
+    /// trickplay asset has to follow the version, not the route id.
+    /// </summary>
+    public BaseItem? ResolvePlayedItem(Guid routeItemId, string? mediaSourceId)
+    {
+        if (!string.IsNullOrEmpty(mediaSourceId)
+            && Guid.TryParse(mediaSourceId, out var sourceId)
+            && sourceId != routeItemId
+            && _libraryManager.GetItemById(sourceId) is Video version
+            && !version.IsFolder
+            && !string.IsNullOrEmpty(version.Path))
+        {
+            return version;
+        }
+        return _libraryManager.GetItemById(routeItemId);
+    }
+
+    // Last time each entry's ".last-served" marker was written, so a
+    // scrubbing session touches the disk once, not once per request.
+    private readonly ConcurrentDictionary<Guid, DateTime> _servedTouch = new();
+    private static readonly TimeSpan ServedTouchInterval = TimeSpan.FromHours(12);
+    private const string LastServedFile = ".last-served";
+
+    /// <summary>
+    /// Record that a client was just given this entry. The prune task's
+    /// "unused for N days" and size-cap phases read this marker. They used to
+    /// read the filesystem's access time, which the plugin's own bookkeeping
+    /// refreshes daily on most mounts (nothing ever aged out) and which never
+    /// moves on noatime mounts (everything aged out, used or not).
+    /// </summary>
+    public void MarkServed(Guid itemId)
+    {
+        var now = DateTime.UtcNow;
+        if (_servedTouch.TryGetValue(itemId, out var last) && now - last < ServedTouchInterval) return;
+        _servedTouch[itemId] = now;
+        TouchLastServed(Path.Combine(GetCacheRoot(), itemId.ToString("N")), now);
+    }
+
+    private static void TouchLastServed(string dir, DateTime now)
+    {
+        try
+        {
+            var path = Path.Combine(dir, LastServedFile);
+            if (!File.Exists(path)) File.WriteAllBytes(path, Array.Empty<byte>());
+            File.SetLastWriteTimeUtc(path, now);
+        }
+        catch (IOException) { /* best effort */ }
+        catch (UnauthorizedAccessException) { /* best effort */ }
     }
 
     /// <summary>
@@ -478,9 +670,12 @@ public sealed class IframeAssetCache
     /// </summary>
     internal IframeVariant IframeFormatFor(BaseItem item)
     {
-        var ms = item.GetMediaSources(false)?.Count > 0 ? item.GetMediaSources(false)[0] : null;
-        var video = ms?.MediaStreams?.FirstOrDefault(s => s.Type == MediaStreamType.Video);
-        return video is null ? IframeVariant.Sdr : IframeFormat.FromVideoRange(video.VideoRangeType);
+        // There is one variant (always SDR H.264, see IframeFormat). This used
+        // to build the item's full media-source list on every cache check —
+        // several database reads per playlist request and per dashboard row —
+        // to arrive at the same constant.
+        _ = item;
+        return IframeVariant.Sdr;
     }
 
     /// <summary>
@@ -513,24 +708,31 @@ public sealed class IframeAssetCache
     /// <summary>
     /// Fire-and-forget warmup with priority hint. <paramref name="isPriority"/>
     /// =true marks the encode as playback-relevant so it leapfrogs any
-    /// pending bulk/background work in the queue. If the item is already
-    /// queued at a lower priority when this is called, it gets promoted
-    /// in-place — the user clicking Play on item #150 of a 200-item bulk
-    /// library encode moves that item to the front instead of waiting
-    /// behind 149 others.
+    /// pending bulk/background work in the queue.
     /// </summary>
-    public void Warmup(Guid itemId, bool isPriority)
+    public void Warmup(Guid itemId, bool isPriority) => Warmup(itemId, isPriority, byAdmin: false, regenerate: false);
+
+    /// <summary>
+    /// <paramref name="byAdmin"/>: an explicit dashboard request, which
+    /// ignores the failure back-off. <paramref name="regenerate"/>: encode
+    /// again even when a valid entry exists (the old entry keeps serving
+    /// until the new one replaces it).
+    /// </summary>
+    public void Warmup(Guid itemId, bool isPriority, bool byAdmin, bool regenerate)
     {
         _logger.LogInformation(
             "[NativeTrickplay] warmup requested for {ItemId} (priority={Priority})",
             itemId, isPriority ? "high" : "normal");
-        if (isPriority) PromoteToPriority(itemId);
-        _ = GetOrCreateAsync(itemId, isPriority).ContinueWith(t =>
+        _ = GetOrCreateAsync(itemId, isPriority, byAdmin, regenerate).ContinueWith(t =>
         {
-            if (t.IsFaulted)
+            var error = t.Exception?.GetBaseException();
+            if (error is EncodeBackoffException or SourceUnreachableException)
             {
-                _logger.LogWarning(t.Exception?.GetBaseException(),
-                    "[NativeTrickplay] warmup failed for {ItemId}", itemId);
+                _logger.LogInformation("[NativeTrickplay] warmup skipped for {ItemId}: {Reason}", itemId, error.Message);
+            }
+            else if (t.IsFaulted)
+            {
+                _logger.LogWarning(error, "[NativeTrickplay] warmup failed for {ItemId}", itemId);
             }
             else if (t.IsCompletedSuccessfully)
             {
@@ -551,20 +753,70 @@ public sealed class IframeAssetCache
     /// <summary>
     /// Same as <see cref="GetOrCreateAsync(Guid)"/> but lets the caller mark
     /// this request as playback-priority so it leapfrogs background work in
-    /// the encoder slot queue. If a Lazy is already in flight for this item,
-    /// the priority is also pushed through <see cref="PromoteToPriority"/> so
-    /// an item already queued at Normal jumps to High in place.
+    /// the encoder slot queue.
     /// </summary>
-    public Task<IframeAsset> GetOrCreateAsync(Guid itemId, bool isPriority)
+    public Task<IframeAsset> GetOrCreateAsync(Guid itemId, bool isPriority) =>
+        GetOrCreateAsync(itemId, isPriority, byAdmin: false, regenerate: false);
+
+    /// <inheritdoc cref="Warmup(Guid, bool, bool, bool)"/>
+    public Task<IframeAsset> GetOrCreateAsync(Guid itemId, bool isPriority, bool byAdmin, bool regenerate)
     {
         var key = itemId.ToString("N");
+        if (!_inflight.ContainsKey(key))
+        {
+            if (byAdmin)
+            {
+                _failures.Clear(GetCacheRoot(), itemId);
+            }
+            else if (RetryAfter(itemId) is DateTime until)
+            {
+                return Task.FromException<IframeAsset>(new EncodeBackoffException(until));
+            }
+        }
+
         var lazy = _inflight.GetOrAdd(key, _ => new Lazy<Task<IframeAsset>>(
-            () => GenerateAsync(itemId, isPriority, _lifetime.ApplicationStopping),
+            () => GenerateAsync(itemId, isPriority, regenerate, _lifetime.ApplicationStopping),
             LazyThreadSafetyMode.ExecutionAndPublication));
         if (isPriority) PromoteToPriority(itemId);
         var task = lazy.Value;
-        if (task.IsCompleted) _inflight.TryRemove(key, out _);
+        // Remove only this Lazy: a plain remove-by-key could drop a newer
+        // encode of the same item that another caller has just started.
+        if (task.IsCompleted) _inflight.TryRemove(new KeyValuePair<string, Lazy<Task<IframeAsset>>>(key, lazy));
         return task;
+    }
+
+    private readonly FailureStore _failures = new();
+
+    /// <summary>
+    /// When an item that failed to encode may be tried again, or null when it
+    /// may be tried now (never failed, back-off over, or its source changed).
+    /// </summary>
+    public DateTime? RetryAfter(Guid itemId)
+    {
+        if (_libraryManager.GetItemById(itemId) is not BaseItem item || string.IsNullOrEmpty(item.Path)) return null;
+        if (!TryGetSourceTicks(item.Path, out var ticks)) return null; // unreachable: let the encode report that
+        return _failures.RetryAfter(GetCacheRoot(), itemId, ticks, DateTime.UtcNow);
+    }
+
+    /// <summary>Drop failure records of items that left the library.</summary>
+    public void ForgetFailuresOfRemovedItems() =>
+        _failures.RemoveWhere(GetCacheRoot(), id => _libraryManager.GetItemById(id) is null);
+
+    /// <summary>
+    /// The source's mtime ticks, or false when it cannot be reached. A
+    /// folder-based item (BDMV/DVD) reports the folder's mtime.
+    /// </summary>
+    private static bool TryGetSourceTicks(string path, out long ticks)
+    {
+        ticks = 0;
+        try
+        {
+            if (File.Exists(path)) { ticks = File.GetLastWriteTimeUtc(path).Ticks; return true; }
+            if (Directory.Exists(path)) { ticks = Directory.GetLastWriteTimeUtc(path).Ticks; return true; }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return false;
     }
 
     /// <summary>
@@ -596,15 +848,22 @@ public sealed class IframeAssetCache
                 {
                     var fi = new FileInfo(file);
                     size += fi.Length;
-                    var t = fi.LastAccessTimeUtc;
-                    if (t > lastAccess) lastAccess = t;
+                    if (fi.Name == LastServedFile) lastAccess = fi.LastWriteTimeUtc;
                     if (fi.Name == ".source-mtime") stampExists = true;
                 }
             }
             catch (IOException) { continue; }
             catch (UnauthorizedAccessException) { continue; }
 
-            if (lastAccess == DateTime.MinValue) lastAccess = DateTime.UtcNow;
+            // "Last used" is the plugin's own ".last-served" marker, never the
+            // filesystem's access time. An entry without one (made by a
+            // version before 1.1.56) counts as used now, and gets its marker,
+            // so an upgrade can never age out a whole cache at once.
+            if (lastAccess == DateTime.MinValue)
+            {
+                lastAccess = DateTime.UtcNow;
+                if (stampExists) TouchLastServed(dirPath, lastAccess);
+            }
             // IsComplete reflects "encode finished cleanly enough to write
             // the stamp" — the stamp is the LAST thing GenerateAsync writes,
             // so its presence implies playlist + segment also exist. After
@@ -762,6 +1021,7 @@ public sealed class IframeAssetCache
             }
             Directory.Move(orphan.Directory, newDir);
             File.WriteAllText(Path.Combine(newDir, ".source-path"), item.Path);
+            File.Delete(Path.Combine(newDir, OrphanSinceFile));
             _logger.LogInformation(
                 "[NativeTrickplay] reclaim: relinked cache entry to {ItemId} ({Name})",
                 item.Id, item.Name);
@@ -798,13 +1058,48 @@ public sealed class IframeAssetCache
         try
         {
             Directory.Delete(dir, recursive: true);
+            _integrity.TryRemove(itemId, out _);
+            _assetInfo.TryRemove(itemId, out _);
+            _servedTouch.TryRemove(itemId, out _);
             return true;
         }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
     }
 
-    private async Task<IframeAsset> GenerateAsync(Guid itemId, bool isPriority, CancellationToken ct)
+    internal const string OrphanSinceFile = ".orphan-since";
+    internal const string QueuedFile = ".queued";
+
+    /// <summary>
+    /// When this entry was first seen without a library item, recording "now"
+    /// on the first sighting. Jellyfin drops items whose files vanish from a
+    /// library folder that is still partly reachable (one disk of several
+    /// unmounted, Folder.ValidateChildrenInternal2), and re-creates them with
+    /// the same ids when the files return. Deleting their entries on first
+    /// sight would throw away work that becomes valid again by itself.
+    /// </summary>
+    public DateTime OrphanedSince(CacheEntry entry)
+    {
+        var path = Path.Combine(entry.Directory, OrphanSinceFile);
+        try
+        {
+            if (File.Exists(path)) return File.GetLastWriteTimeUtc(path);
+            File.WriteAllBytes(path, Array.Empty<byte>());
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return DateTime.UtcNow;
+    }
+
+    /// <summary>The entry's item is back in the library: forget it was orphaned.</summary>
+    public void ClearOrphaned(CacheEntry entry)
+    {
+        try { File.Delete(Path.Combine(entry.Directory, OrphanSinceFile)); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private async Task<IframeAsset> GenerateAsync(Guid itemId, bool isPriority, bool regenerate, CancellationToken ct)
     {
         var priority = isPriority ? PriorityHigh : PriorityNormal;
         if (_libraryManager.GetItemById(itemId) is not BaseItem item || string.IsNullOrEmpty(item.Path))
@@ -812,45 +1107,44 @@ public sealed class IframeAssetCache
             throw new InvalidOperationException($"Item {itemId} not found or has no path.");
         }
 
+        var key = itemId.ToString("N");
         var sourcePath = item.Path;
-        var sourceMtime = File.GetLastWriteTimeUtc(sourcePath);
         var variant = IframeFormatFor(item);
         var encoderTag = IframeFormat.EncoderTag(variant);
-        var sourceSize = new FileInfo(sourcePath).Length;
+        var cacheRoot = GetCacheRoot();
+        var dir = Path.Combine(cacheRoot, key);
 
-        var dir = Path.Combine(GetCacheRoot(), itemId.ToString("N"));
+        // Fast path: already cached and usable. Skipped for an explicit
+        // regenerate, which replaces a valid entry.
+        if (!regenerate && GetCacheState(itemId, out var cachedPlaylist, out var cachedSegment) == CacheState.Valid)
+        {
+            _logger.LogDebug(
+                "[NativeTrickplay] GenerateAsync fast-path hit for {ItemId} ({Name})",
+                itemId, item.Name);
+            // Mirror the encode-path's finally cleanup. Otherwise a
+            // Warmup→GetOrCreate→fast-path-hit chain leaves the Lazy
+            // permanently in _inflight, which TryEvict treats as
+            // "currently encoding" and refuses to delete the cache.
+            _inflight.TryRemove(key, out _);
+            return new IframeAsset(
+                await File.ReadAllTextAsync(cachedPlaylist, ct).ConfigureAwait(false), cachedSegment);
+        }
+
         Directory.CreateDirectory(dir);
-
         var playlistPath = Path.Combine(dir, "iframe.m3u8");
         var segmentPath = Path.Combine(dir, "iframe.m4s");
         var stampPath = Path.Combine(dir, ".source-mtime");
+        var tmpSegmentPath = segmentPath + ".tmp";
+        var tmpPlaylistPath = playlistPath + ".tmp";
+        var queuedPath = Path.Combine(dir, QueuedFile);
 
-        // Fast path: already cached, fresh, and encoded in the right format.
-        if (File.Exists(playlistPath) && File.Exists(segmentPath) && File.Exists(stampPath))
-        {
-            var stampContent = await File.ReadAllTextAsync(stampPath, ct).ConfigureAwait(false);
-            if (ParseStamp(stampContent, out var stampedMtime, out var stampedEncoder)
-                && stampedMtime == sourceMtime.Ticks
-                && stampedEncoder == encoderTag)
-            {
-                _logger.LogDebug(
-                    "[NativeTrickplay] GenerateAsync fast-path hit for {ItemId} ({Name})",
-                    itemId, item.Name);
-                // Mirror the encode-path's finally cleanup. Otherwise a
-                // Warmup→GetOrCreate→fast-path-hit chain leaves the Lazy
-                // permanently in _inflight, which TryEvict treats as
-                // "currently encoding" and refuses to delete the cache.
-                _inflight.TryRemove(itemId.ToString("N"), out _);
-                return new IframeAsset(
-                    await File.ReadAllTextAsync(playlistPath, ct).ConfigureAwait(false), segmentPath);
-            }
-        }
+        // Marks "an encode of this item is owed". It survives a server stop,
+        // so StartupResumeService can re-queue work that was waiting for a
+        // slot, not only the one encode that had started.
+        try { File.WriteAllBytes(queuedPath, Array.Empty<byte>()); }
+        catch (IOException) { /* best effort */ }
+        catch (UnauthorizedAccessException) { /* best effort */ }
 
-        _logger.LogInformation(
-            "[NativeTrickplay] generation START for {ItemId} ({Name}): source={SourcePath} ({SourceMb} MiB), encoder={Encoder}, awaiting concurrency slot...",
-            itemId, item.Name, sourcePath, sourceSize / (1024 * 1024), encoderTag);
-
-        var key = itemId.ToString("N");
         // Episode metadata for the dashboard's display name. Movies and
         // other non-episode items leave these null.
         string? seriesName = null;
@@ -889,20 +1183,31 @@ public sealed class IframeAssetCache
         // this guard, a cancel-during-queue path would over-release and
         // wedge the slot manager.
         bool slotAcquired = false;
+        long sourceTicks = 0;
         try
         {
             var slotWaitSw = Stopwatch.StartNew();
             await AcquireSlotAsync(priority, itemId, ictk).ConfigureAwait(false);
             slotAcquired = true;
             slotWaitSw.Stop();
-            if (slotWaitSw.ElapsedMilliseconds > 100)
-            {
-                _logger.LogInformation(
-                    "[NativeTrickplay] generation queued behind {WaitMs}ms wait for {ItemId} (priority={Priority})",
-                    slotWaitSw.ElapsedMilliseconds, itemId, priority);
-            }
 
-            var tmpSegmentPath = segmentPath + ".tmp";
+            // The source is looked at only now, when the encode really starts:
+            // a bulk request queues thousands of items, and stat-ing each one
+            // on a NAS inside the HTTP request made that request crawl. It is
+            // also the mtime the encode actually reads.
+            if (!TryGetSourceTicks(sourcePath, out sourceTicks))
+            {
+                throw new SourceUnreachableException(sourcePath);
+            }
+            if (!File.Exists(sourcePath))
+            {
+                throw new NotSupportedException("Folder-based items (disc structures) are not supported.");
+            }
+            var sourceSize = new FileInfo(sourcePath).Length;
+            _logger.LogInformation(
+                "[NativeTrickplay] generation START for {ItemId} ({Name}): source={SourcePath} ({SourceMb} MiB), encoder={Encoder}, waited {WaitMs}ms for a slot (priority={Priority})",
+                itemId, item.Name, sourcePath, sourceSize / (1024 * 1024), encoderTag, slotWaitSw.ElapsedMilliseconds, priority);
+
             if (File.Exists(tmpSegmentPath)) File.Delete(tmpSegmentPath);
 
             // Mark progress as running and expose the .tmp path so the
@@ -914,7 +1219,7 @@ public sealed class IframeAssetCache
             progress.TmpSegmentPath = tmpSegmentPath;
 
             var ffmpegSw = Stopwatch.StartNew();
-            await RunFfmpegAsync(sourcePath, tmpSegmentPath, variant, progress, ictk).ConfigureAwait(false);
+            await RunFfmpegAsync(item, sourcePath, tmpSegmentPath, variant, progress, ictk).ConfigureAwait(false);
             ffmpegSw.Stop();
             var encodedBytes = File.Exists(tmpSegmentPath) ? new FileInfo(tmpSegmentPath).Length : 0;
             _logger.LogInformation(
@@ -944,16 +1249,35 @@ public sealed class IframeAssetCache
                 "[NativeTrickplay] PTS probe for {ItemId} took {ElapsedMs}ms; total trickplay duration {DurationSec:F1}s, playlist={PlaylistBytes}B",
                 itemId, probeSw.ElapsedMilliseconds, totalDuration, template.Length);
 
-            File.Move(tmpSegmentPath, segmentPath, overwrite: true);
-            await File.WriteAllTextAsync(playlistPath, template, ictk).ConfigureAwait(false);
+            // Publish. Everything new is on disk before anything old is
+            // touched, so a failure up to here leaves a previous entry (a
+            // regenerate) serving. The stamp is the validity marker: it goes
+            // first and comes back last, so no moment exists where an old
+            // playlist is "valid" next to a new segment file.
+            await File.WriteAllTextAsync(tmpPlaylistPath, template, ictk).ConfigureAwait(false);
+            string? previousStamp = File.Exists(stampPath) ? await File.ReadAllTextAsync(stampPath, ictk).ConfigureAwait(false) : null;
+            File.Delete(stampPath);
+            try
+            {
+                File.Move(tmpSegmentPath, segmentPath, overwrite: true);
+            }
+            catch (Exception) when (previousStamp is not null)
+            {
+                // Windows refuses to replace a file a client is reading.
+                // Nothing was replaced yet: put the old entry back in service.
+                File.WriteAllText(stampPath, previousStamp);
+                throw;
+            }
+            File.Move(tmpPlaylistPath, playlistPath, overwrite: true);
             // Source path sidecar — lets ReclaimOrphans re-match this entry to
             // its item by exact path if the item's GUID ever changes (server
-            // reinstall / DB rebuild / library move). Written BEFORE the stamp
-            // so the stamp stays the completeness marker (last file written).
+            // reinstall / DB rebuild / library move).
             await File.WriteAllTextAsync(Path.Combine(dir, ".source-path"), sourcePath, ictk)
                 .ConfigureAwait(false);
-            await File.WriteAllTextAsync(stampPath, FormatStamp(sourceMtime.Ticks, encoderTag), ictk)
+            TouchLastServed(dir, DateTime.UtcNow);
+            await File.WriteAllTextAsync(stampPath, FormatStamp(sourceTicks, encoderTag), ictk)
                 .ConfigureAwait(false);
+            _failures.Clear(cacheRoot, itemId);
 
             _logger.LogInformation(
                 "[NativeTrickplay] generation DONE for {ItemId} ({Name}): {Frames} {Variant} I-frames, {EncodedMb} MiB, {Elapsed}ms total",
@@ -970,11 +1294,21 @@ public sealed class IframeAssetCache
                 itemId, item.Name);
             throw;
         }
+        catch (SourceUnreachableException)
+        {
+            // Not a failure of the item: the mount is away. Nothing is
+            // recorded, so it is tried again as soon as anything asks.
+            _logger.LogWarning(
+                "[NativeTrickplay] generation skipped for {ItemId} ({Name}): source file is not reachable ({Path})",
+                itemId, item.Name, sourcePath);
+            throw;
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogError(ex,
                 "[NativeTrickplay] generation FAILED for {ItemId} ({Name})",
                 itemId, item.Name);
+            _failures.RecordFailure(cacheRoot, itemId, sourceTicks, ex.Message, DateTime.UtcNow);
             throw;
         }
         finally
@@ -986,21 +1320,29 @@ public sealed class IframeAssetCache
             // proxy) stops returning false after the encode is done.
             _inflight.TryRemove(key, out _);
 
-            // Cancellation cleanup: delete the partial .tmp segment file so
-            // it doesn't sit around eating disk space. (Successful encodes
-            // already moved tmp → final, so File.Exists returns false; this
-            // only matches the canceled / failed case.) The cache directory,
-            // any prior valid stamp file, and any prior valid segment all
-            // remain — a previous successful encode keeps serving.
-            if (linkedCts.IsCancellationRequested && progress.TmpSegmentPath is { } tmpPath)
+            // A server stop keeps the partial file and the ".queued" marker:
+            // together they tell StartupResumeService to pick this item up
+            // again after the restart. (Before 1.1.56 the partial file was
+            // deleted on every cancellation, shutdown included, so only a
+            // crash or a kill was ever resumed.) Every other ending — done,
+            // failed, cancelled by an admin — clears them. A previous valid
+            // entry is never touched here.
+            if (!ct.IsCancellationRequested)
             {
-                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); }
-                catch (IOException) { /* best effort */ }
-                catch (UnauthorizedAccessException) { /* best effort */ }
+                DeleteQuietly(tmpSegmentPath);
+                DeleteQuietly(tmpPlaylistPath);
+                DeleteQuietly(queuedPath);
             }
 
             if (slotAcquired) ReleaseSlot();
         }
+    }
+
+    private static void DeleteQuietly(string path)
+    {
+        try { File.Delete(path); }
+        catch (IOException) { /* best effort */ }
+        catch (UnauthorizedAccessException) { /* best effort */ }
     }
 
     /// <summary>
@@ -1074,8 +1416,8 @@ public sealed class IframeAssetCache
         var ticks = item.RunTimeTicks;
         if (ticks is null or <= 0) return null;
         var cfg = Plugin.Instance?.Configuration ?? new PluginConfiguration();
-        var interval = cfg.IframeIntervalSeconds <= 0 ? 1.0 : cfg.IframeIntervalSeconds;
-        var width = cfg.IframeWidth <= 0 ? 320 : cfg.IframeWidth;
+        var interval = EncodeSettings.Interval(cfg);
+        var width = EncodeSettings.Height(cfg);
         var sourceSeconds = ticks.Value / 10_000_000.0;
         var frameCount = sourceSeconds / interval;
 
@@ -1090,10 +1432,10 @@ public sealed class IframeAssetCache
         return total > 0 ? (long)total : null;
     }
 
-    private async Task RunFfmpegAsync(string inputPath, string outputPath, IframeVariant variant, InflightProgress? progress, CancellationToken ct)
+    private async Task RunFfmpegAsync(BaseItem item, string inputPath, string outputPath, IframeVariant variant, InflightProgress? progress, CancellationToken ct)
     {
         var cfg = Plugin.Instance?.Configuration ?? new PluginConfiguration();
-        var (isHdrSource, is10BitSource, srcCodec, srcHeight) = ProbeSourceVideo(inputPath);
+        var (isHdrSource, is10BitSource, srcCodec, srcHeight) = await GetSourceVideoInfoAsync(item, inputPath, ct).ConfigureAwait(false);
         if (progress is not null)
         {
             progress.SourceProfile = FormatSourceProfile(srcHeight, srcCodec, is10BitSource, isHdrSource);
@@ -1195,8 +1537,19 @@ public sealed class IframeAssetCache
 
             try
             {
-                await RunProcessAsync(_encoder.EncoderPath, args, ct, stdoutLineCallback: onLine).ConfigureAwait(false);
+                await RunProcessAsync(_encoder.EncoderPath, args, ct, stdoutLineCallback: onLine, watchForStall: true).ConfigureAwait(false);
                 return;
+            }
+            catch (TimeoutException ex) when (tryHwaccel && hwName is not null)
+            {
+                // A hardware decoder that hangs is the usual reason an encode
+                // stops making progress. Give software decode one attempt.
+                _logger.LogWarning(
+                    "[NativeTrickplay] {Message} Retrying {Input} with software decode.", ex.Message, inputPath);
+                tryGpuTonemap = false;
+                tryHwaccel = false;
+                attemptIndex++;
+                continue;
             }
             catch (InvalidOperationException ex)
             {
@@ -1269,6 +1622,40 @@ public sealed class IframeAssetCache
     /// 8-bit-on-10-bit hwdownload is recoverable via the software-decode
     /// fallback.
     /// </summary>
+    /// <summary>
+    /// HDR flag, bit depth, codec and height of the source's video stream,
+    /// taken from the stream data Jellyfin already stores for the item (the
+    /// same ffprobe fields, read at library scan). Only an item Jellyfin has
+    /// no video stream for is probed here. The probe used to run for every
+    /// encode with a 3 s limit; when it timed out (first file on a sleeping
+    /// disk) an HDR film was encoded without tone-mapping and that washed-out
+    /// result was cached for good.
+    /// </summary>
+    private async Task<(bool IsHdr, bool Is10Bit, string? Codec, int? Height)> GetSourceVideoInfoAsync(
+        BaseItem item, string inputPath, CancellationToken ct)
+    {
+        try
+        {
+            var video = item.GetMediaStreams()?.FirstOrDefault(s => s.Type == MediaStreamType.Video);
+            if (video is not null && !string.IsNullOrEmpty(video.Codec))
+            {
+                var transfer = (video.ColorTransfer ?? string.Empty).ToLowerInvariant();
+                var pixFmt = (video.PixelFormat ?? string.Empty).ToLowerInvariant();
+                var is10Bit = video.BitDepth >= 10
+                    || pixFmt.Contains("p10", StringComparison.Ordinal)
+                    || pixFmt.Contains("10le", StringComparison.Ordinal)
+                    || pixFmt.Contains("10be", StringComparison.Ordinal);
+                return (transfer is "smpte2084" or "arib-std-b67", is10Bit, video.Codec.ToLowerInvariant(),
+                    video.Height is > 0 ? video.Height : null);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "[NativeTrickplay] no stored stream info for {Path}, probing the file", inputPath);
+        }
+        return await Task.Run(() => ProbeSourceVideo(inputPath), ct).ConfigureAwait(false);
+    }
+
     private (bool IsHdr, bool Is10Bit, string? Codec, int? Height) ProbeSourceVideo(string inputPath)
     {
         try
@@ -1298,7 +1685,7 @@ public sealed class IframeAssetCache
             // the 3 s timeout and mis-probe the source as SDR/8-bit.
             var stdoutTask = proc.StandardOutput.ReadToEndAsync();
             var stderrTask = proc.StandardError.ReadToEndAsync();
-            if (!proc.WaitForExit(3000))
+            if (!proc.WaitForExit(15000))
             {
                 proc.Kill(entireProcessTree: true);
                 return (false, false, null, null);
@@ -1409,8 +1796,8 @@ public sealed class IframeAssetCache
         // Hardware decode args go BEFORE -i.
         if (hwaccelArgs is { Count: > 0 }) args.AddRange(hwaccelArgs);
 
-        var width = cfg.IframeWidth.ToString(CultureInfo.InvariantCulture);
-        var interval = cfg.IframeIntervalSeconds <= 0 ? 1.0 : cfg.IframeIntervalSeconds;
+        var width = EncodeSettings.Height(cfg).ToString(CultureInfo.InvariantCulture);
+        var interval = EncodeSettings.Interval(cfg);
         var fps = (1.0 / interval).ToString("0.######", CultureInfo.InvariantCulture);
         var intervalStr = interval.ToString("0.######", CultureInfo.InvariantCulture);
 
@@ -1561,8 +1948,8 @@ public sealed class IframeAssetCache
         {
             "-vf", filterChain,
             "-c:v", "libx264",
-            "-preset", cfg.IframePreset,
-            "-crf", cfg.IframeCrf.ToString(CultureInfo.InvariantCulture),
+            "-preset", EncodeSettings.Preset(cfg),
+            "-crf", EncodeSettings.Crf(cfg).ToString(CultureInfo.InvariantCulture),
             "-profile:v", "main", "-level:v", "4.0",
             "-x264-params", "keyint=1:scenecut=0:open-gop=0:colorprim=bt709:transfer=bt709:colormatrix=bt709",
             "-color_primaries", "bt709",
@@ -1977,7 +2364,9 @@ public sealed class IframeAssetCache
             filePath
         };
 
-        var stdout = await RunProcessAsync(ffprobe, args, ct, captureStdout: true).ConfigureAwait(false);
+        using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        probeCts.CancelAfter(TimeSpan.FromMinutes(5));
+        var stdout = await RunProcessAsync(ffprobe, args, probeCts.Token, captureStdout: true).ConfigureAwait(false);
         var ptsList = new List<double>(expectedCount);
         foreach (var raw in stdout.Split('\n'))
         {
@@ -2008,12 +2397,21 @@ public sealed class IframeAssetCache
         return durations;
     }
 
+    /// <summary>
+    /// How long an encode may go without advancing before it is stopped.
+    /// ffmpeg reports its position twice a second; a hung hardware decoder or
+    /// a stalled network read reports nothing new, and used to hold the
+    /// encoder slot until Jellyfin was restarted.
+    /// </summary>
+    internal static TimeSpan StallTimeout { get; set; } = TimeSpan.FromMinutes(10);
+
     private async Task<string> RunProcessAsync(
         string fileName,
         IReadOnlyList<string> args,
         CancellationToken ct,
         bool captureStdout = false,
-        Action<string>? stdoutLineCallback = null)
+        Action<string>? stdoutLineCallback = null,
+        bool watchForStall = false)
     {
         // When a line callback is supplied, force stdout redirection — the
         // caller (RunFfmpegAsync) needs to consume `-progress pipe:1` output
@@ -2035,37 +2433,74 @@ public sealed class IframeAssetCache
         using var proc = new Process { StartInfo = psi };
         proc.Start();
 
-        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+        // runCts ends the run for either reason: the caller's token, or the
+        // stall watchdog below.
+        using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var watchdogCts = new CancellationTokenSource();
+        var token = runCts.Token;
+        long lastAdvance = Stopwatch.GetTimestamp();
+        bool stalled = false;
+
+        var stderrTask = ReadBoundedAsync(proc.StandardError, token);
         Task<string> stdoutTask;
         if (stdoutLineCallback is not null)
         {
             // Stream stdout line-by-line off the threadpool so the callback
             // fires as ffmpeg emits progress (~every 0.5s) instead of only
-            // once at process exit. Accumulate the full output too so the
-            // captureStdout=true callers (currently none for this path, but
-            // a future caller that wants both progress + final stdout would
-            // get correct semantics) still see what they expect.
+            // once at process exit.
             stdoutTask = Task.Run(async () =>
             {
                 var sb = captureStdout ? new System.Text.StringBuilder() : null;
+                string? lastPosition = null;
                 string? line;
-                while ((line = await proc.StandardOutput.ReadLineAsync(ct).ConfigureAwait(false)) is not null)
+                while ((line = await proc.StandardOutput.ReadLineAsync(token).ConfigureAwait(false)) is not null)
                 {
+                    // "Advancing" = the reported output position changed.
+                    if (line.StartsWith("out_time", StringComparison.Ordinal)
+                        && !string.Equals(line, lastPosition, StringComparison.Ordinal))
+                    {
+                        lastPosition = line;
+                        Volatile.Write(ref lastAdvance, Stopwatch.GetTimestamp());
+                    }
                     try { stdoutLineCallback(line); }
                     catch { /* swallow callback exceptions — never let UI plumbing kill an encode */ }
                     sb?.AppendLine(line);
                 }
                 return sb?.ToString() ?? string.Empty;
-            }, ct);
+            }, token);
         }
         else
         {
-            stdoutTask = captureStdout ? proc.StandardOutput.ReadToEndAsync(ct) : Task.FromResult(string.Empty);
+            stdoutTask = captureStdout ? proc.StandardOutput.ReadToEndAsync(token) : Task.FromResult(string.Empty);
+        }
+
+        if (watchForStall && stdoutLineCallback is not null)
+        {
+            var limit = StallTimeout;
+            var every = TimeSpan.FromTicks(Math.Clamp(limit.Ticks / 4, TimeSpan.FromMilliseconds(50).Ticks, TimeSpan.FromSeconds(30).Ticks));
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        await Task.Delay(every, watchdogCts.Token).ConfigureAwait(false);
+                        if (Stopwatch.GetElapsedTime(Volatile.Read(ref lastAdvance)) > limit)
+                        {
+                            Volatile.Write(ref stalled, true);
+                            runCts.Cancel();
+                            return;
+                        }
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch (ObjectDisposedException) { }
+            });
         }
 
         try
         {
-            await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+            await proc.WaitForExitAsync(token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -2087,7 +2522,16 @@ public sealed class IframeAssetCache
                 }
             }
             catch { /* already gone */ }
+            if (Volatile.Read(ref stalled) && !ct.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"{Path.GetFileName(fileName)} made no progress for {StallTimeout.TotalMinutes:0.#} minutes and was stopped.");
+            }
             throw;
+        }
+        finally
+        {
+            watchdogCts.Cancel();
         }
 
         var stderr = await stderrTask.ConfigureAwait(false);
@@ -2097,6 +2541,28 @@ public sealed class IframeAssetCache
             throw new InvalidOperationException($"{Path.GetFileName(fileName)} exited {proc.ExitCode}: {stderr}");
         }
         return stdout;
+    }
+
+    /// <summary>
+    /// Reads a process's stderr keeping only its first 16 kB and its most
+    /// recent 48 kB. A damaged file can make ffmpeg print an error per frame
+    /// for two hours; all of it used to be held in memory.
+    /// </summary>
+    private static async Task<string> ReadBoundedAsync(StreamReader reader, CancellationToken ct)
+    {
+        const int Head = 16 * 1024, Tail = 48 * 1024;
+        var sb = new System.Text.StringBuilder();
+        var buf = new char[4096];
+        int n;
+        while ((n = await reader.ReadAsync(buf.AsMemory(), ct).ConfigureAwait(false)) > 0)
+        {
+            sb.Append(buf, 0, n);
+            if (sb.Length > Head + (2 * Tail))
+            {
+                sb.Remove(Head, sb.Length - Head - Tail);
+            }
+        }
+        return sb.ToString();
     }
 
     private static string BuildPlaylist(long initSize, IReadOnlyList<FragmentRange> fragments, IReadOnlyList<double> durations)

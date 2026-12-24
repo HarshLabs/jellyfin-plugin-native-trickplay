@@ -104,17 +104,7 @@ public sealed class StartupResumeService : IHostedService, IDisposable
         var cfg = Plugin.Instance?.Configuration;
         if (cfg is null || !cfg.Enabled || !cfg.ResumeInterruptedEncodesOnStartup) return;
 
-        // Resolve the same cache root IframeAssetCache uses (custom path
-        // if configured, else the Jellyfin default).
-        string root;
-        if (!string.IsNullOrWhiteSpace(cfg.CacheDirectory) && Directory.Exists(cfg.CacheDirectory))
-        {
-            root = cfg.CacheDirectory;
-        }
-        else
-        {
-            root = Path.Combine(_paths.CachePath, "native-trickplay");
-        }
+        var root = _cache.GetCacheRoot();
         if (!Directory.Exists(root))
         {
             _logger.LogDebug("[NativeTrickplay] resume scan: cache root does not exist, nothing to resume");
@@ -128,16 +118,27 @@ public sealed class StartupResumeService : IHostedService, IDisposable
             var name = Path.GetFileName(dir);
             if (!Guid.TryParseExact(name, "N", out var itemId)) continue;
 
-            var tmp = Path.Combine(dir, "iframe.m4s.tmp");
-            var seg = Path.Combine(dir, "iframe.m4s");
-            var stamp = Path.Combine(dir, ".source-mtime");
-
-            // Heuristic for "interrupted": a .tmp file is present, AND
-            // either the final segment is missing OR the stamp is. Either
-            // condition means GenerateAsync didn't make it to its
-            // commit step (File.Move + WriteAllText for the stamp).
-            if (!File.Exists(tmp)) { skipped++; continue; }
-            if (File.Exists(seg) && File.Exists(stamp)) { skipped++; continue; }
+            // "An encode was owed when the server went down": the partial
+            // output of the encode that was running, or the marker of one
+            // that was still waiting for a slot.
+            var interrupted = File.Exists(Path.Combine(dir, "iframe.m4s.tmp"))
+                || File.Exists(Path.Combine(dir, IframeAssetCache.QueuedFile));
+            if (!interrupted) { skipped++; continue; }
+            if (_cache.IsCached(itemId))
+            {
+                // A regenerate was interrupted: the previous entry is intact
+                // and keeps serving. Clear the leftovers, don't re-encode.
+                try
+                {
+                    File.Delete(Path.Combine(dir, "iframe.m4s.tmp"));
+                    File.Delete(Path.Combine(dir, "iframe.m3u8.tmp"));
+                    File.Delete(Path.Combine(dir, IframeAssetCache.QueuedFile));
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                skipped++;
+                continue;
+            }
 
             // Item must still exist in the library — otherwise the
             // orphan dir is dead and should be cleaned by the pruner,

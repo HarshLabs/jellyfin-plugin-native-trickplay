@@ -91,53 +91,84 @@ public sealed class PreGenerateIframeAssetsTask : IScheduledTask
             return;
         }
 
-        int processed = 0, generated = 0, cached = 0, failed = 0;
-        foreach (var item in items)
+        int processed = 0, generated = 0, cached = 0, failed = 0, unreachable = 0, backedOff = 0;
+
+        // Keep as many encodes in flight as "Concurrent encodes" allows. The
+        // task used to await each item before asking for the next, so it ran
+        // one encode at a time whatever the setting said.
+        var running = new List<Task>();
+        async Task Encode(BaseItem item)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            if (string.IsNullOrEmpty(item.Path))
-            {
-                processed++;
-                progress.Report(100.0 * processed / total);
-                continue;
-            }
-
             try
             {
-                if (_cache.TryGetCached(item.Id) is not null)
-                {
-                    cached++;
-                }
-                else
-                {
-                    // WaitAsync lets the user cancel the scheduled task without
-                    // killing the in-flight ffmpeg — ffmpeg uses
-                    // ApplicationStopping internally and will finish encoding
-                    // the current item to disk, where the next run picks up.
-                    await _cache.GetOrCreateAsync(item.Id)
-                        .WaitAsync(cancellationToken)
-                        .ConfigureAwait(false);
-                    generated++;
-                    _logger.LogDebug("[NativeTrickplay] pre-gen: encoded {Id} ({Name})", item.Id, item.Name);
-                }
+                // WaitAsync lets the user cancel the scheduled task without
+                // killing the in-flight ffmpeg — ffmpeg uses
+                // ApplicationStopping internally and will finish encoding
+                // the current item to disk, where the next run picks up.
+                await _cache.GetOrCreateAsync(item.Id).WaitAsync(cancellationToken).ConfigureAwait(false);
+                Interlocked.Increment(ref generated);
+                _logger.LogDebug("[NativeTrickplay] pre-gen: encoded {Id} ({Name})", item.Id, item.Name);
             }
             catch (OperationCanceledException)
             {
                 throw;
             }
+            catch (EncodeBackoffException)
+            {
+                Interlocked.Increment(ref backedOff);
+            }
+            catch (SourceUnreachableException)
+            {
+                Interlocked.Increment(ref unreachable);
+            }
             catch (Exception ex)
             {
-                failed++;
-                _logger.LogWarning(ex, "[NativeTrickplay] pre-gen: failed for {Id} ({Name})", item.Id, item.Name);
+                Interlocked.Increment(ref failed);
+                _logger.LogWarning("[NativeTrickplay] pre-gen: failed for {Id} ({Name}): {Error}", item.Id, item.Name, FirstLine(ex.Message));
             }
-
-            processed++;
-            progress.Report(100.0 * processed / total);
         }
 
+        foreach (var item in items)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            processed++;
+            progress.Report(100.0 * processed / total);
+
+            if (string.IsNullOrEmpty(item.Path)) continue;
+
+            if (_cache.IsCached(item.Id))
+            {
+                cached++;
+                continue;
+            }
+            // Mount offline: nothing to encode from, and nothing wrong with
+            // the item. Count it once here, not as thousands of failures.
+            if (!System.IO.File.Exists(item.Path) && !System.IO.Directory.Exists(item.Path))
+            {
+                unreachable++;
+                continue;
+            }
+
+            var limit = Math.Max(1, Plugin.Instance?.Configuration.MaxConcurrentGenerations ?? 1);
+            while (running.Count >= limit)
+            {
+                var done = await Task.WhenAny(running).ConfigureAwait(false);
+                running.Remove(done);
+                await done.ConfigureAwait(false); // surfaces cancellation
+            }
+            running.Add(Encode(item));
+        }
+        await Task.WhenAll(running).ConfigureAwait(false);
+
         _logger.LogInformation(
-            "[NativeTrickplay] pre-gen done: {Processed}/{Total} processed, {Generated} encoded, {Cached} already-cached, {Failed} failed",
-            processed, total, generated, cached, failed);
+            "[NativeTrickplay] pre-gen done: {Processed}/{Total} processed, {Generated} encoded, {Cached} already-cached, {Failed} failed, "
+            + "{BackedOff} waiting to be retried after an earlier failure, {Unreachable} with an unreachable source file",
+            processed, total, generated, cached, failed, backedOff, unreachable);
+    }
+
+    private static string FirstLine(string s)
+    {
+        var idx = s.IndexOf('\n');
+        return idx < 0 ? s : s[..idx];
     }
 }

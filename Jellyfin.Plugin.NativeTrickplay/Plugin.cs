@@ -128,6 +128,33 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool EncodeOnLibraryAdd { get; set; } = false;
 }
 
+/// <summary>
+/// The encode settings as the encoder may safely use them. The settings page
+/// suggests ranges but nothing enforces them, and one bad value (an odd
+/// height, for instance: x264 needs even dimensions) made every encode fail.
+/// Stored values are left as they are; they are corrected where they are read.
+/// </summary>
+internal static class EncodeSettings
+{
+    private static readonly string[] Presets =
+        ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"];
+
+    /// <summary>Thumbnail height in pixels: even, 64 to 2160. (The setting is named IframeWidth.)</summary>
+    public static int Height(PluginConfiguration cfg)
+    {
+        var h = cfg.IframeWidth <= 0 ? 320 : cfg.IframeWidth;
+        return Math.Clamp(h, 64, 2160) / 2 * 2;
+    }
+
+    public static int Crf(PluginConfiguration cfg) => Math.Clamp(cfg.IframeCrf, 0, 51);
+
+    public static double Interval(PluginConfiguration cfg) =>
+        double.IsFinite(cfg.IframeIntervalSeconds) && cfg.IframeIntervalSeconds > 0 ? cfg.IframeIntervalSeconds : 1.0;
+
+    public static string Preset(PluginConfiguration cfg) =>
+        Array.IndexOf(Presets, cfg.IframePreset) >= 0 ? cfg.IframePreset : "ultrafast";
+}
+
 public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 {
     public Plugin(IApplicationPaths applicationPaths, IXmlSerializer xmlSerializer)
