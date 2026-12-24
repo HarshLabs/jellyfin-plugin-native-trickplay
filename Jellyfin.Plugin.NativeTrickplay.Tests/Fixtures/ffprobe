@@ -1,0 +1,9 @@
+#!/bin/sh
+# Stand-in for ffprobe: packet times for the fixture, and a source probe that,
+# for a file named *hdr*, answers too late to be useful (the plugin must not
+# depend on it to know a source is HDR).
+case "$*" in
+  *packet=pts_time*) printf '0.000000\n2.000000\n4.000000\n';;
+  *hdr*) sleep 4; printf 'codec_name=hevc\nheight=2160\npix_fmt=yuv420p10le\ncolor_transfer=smpte2084\n';;
+  *) printf 'codec_name=h264\nheight=720\npix_fmt=yuv420p\ncolor_transfer=bt709\n';;
+esac

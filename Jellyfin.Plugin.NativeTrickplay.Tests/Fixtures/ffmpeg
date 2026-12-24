@@ -1,0 +1,26 @@
+#!/bin/sh
+# Stand-in for ffmpeg in the unit tests. Behaviour is chosen by the input
+# file name; every call is appended to calls.log next to this script.
+dir=$(dirname "$0")
+in=""; vf=""; prev=""
+for a in "$@"; do
+  [ "$prev" = "-i" ] && in="$a"
+  [ "$prev" = "-vf" ] && vf="$a"
+  prev="$a"; out="$a"
+done
+case "$1 $2" in *"-filters"*) exit 0;; esac
+touch "$dir/running.$$"
+echo "start in=$in vf=$vf concurrent=$(ls "$dir" | grep -c '^running\.')" >> "$dir/calls.log"
+trap 'rm -f "$dir/running.$$"' EXIT
+case "$vf" in
+  *scale=-2:*[13579],*|*scale=-2:*[13579]) echo "height not divisible by 2" >&2; exit 1;;
+esac
+case "$in" in
+  *fail*) echo "Invalid data found when processing input" >&2; exit 1;;
+  *hang*) : > "$out"; echo "out_time_us=1000000"; sleep 600; exit 0;;
+  *slow*) sleep 0.4;;
+esac
+cp "$dir/iframe.m4s" "$out"
+echo "out_time_us=6000000"
+echo "progress=end"
+echo "end in=$in" >> "$dir/calls.log"

@@ -32,4 +32,8 @@
   <ItemGroup>
     <EmbeddedResource Include="Configuration/configPage.html" />
   </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Jellyfin.Plugin.NativeTrickplay.Tests" />
+  </ItemGroup>
 </Project>
