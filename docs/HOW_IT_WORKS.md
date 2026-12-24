@@ -21,14 +21,28 @@ Each item gets a directory under the cache root:
 <cache root>/native-trickplay/<itemId>/
 ├── iframe.m4s          ← the encoded I-frames as a single fMP4 file
 ├── iframe.m3u8         ← the HLS I-frame playlist (byte-range references into iframe.m4s)
-└── .source-mtime       ← stamp:  "<source mtime ticks>:<encoder tag>"
+├── .source-mtime       ← stamp:  "<source mtime ticks>:<encoder tag>"
+├── .source-path        ← the source file's path (used to relink after a reinstall)
+└── .last-served        ← its modification time = when a client was last given this entry
 ```
 
-A cache entry is **valid** if and only if all three files exist AND the
-`.source-mtime` ticks match the source video's current mtime AND the
-encoder tag matches the version this build produces. Anything else — file
-missing, source modified, encoder upgraded — and the entry is invalid;
-it gets re-encoded the next time something requests it.
+A cache entry is **valid** when the playlist, segment file and stamp exist,
+the encoder tag matches the version this build produces, the playlist and the
+segment file agree (the playlist is complete and its last byte range lies
+inside the file), and the `.source-mtime` ticks match the source video's
+current mtime. Anything else — file missing or truncated, source replaced,
+encoder upgraded — and the entry is invalid; it gets re-encoded the next time
+something requests it.
+
+**A source file that cannot be reached is not a changed source.** When the
+NAS is asleep, a drive is unplugged or a mount is missing, the entry stays
+valid: it is not evicted and nothing is re-queued. It simply works again when
+the files are back.
+
+Other files that can appear in an entry's directory: `iframe.m4s.tmp` (an
+encode in progress), `.queued` (an encode is owed; see §4.6) and
+`.orphan-since` (see §7). `failures.json` at the cache root remembers failed
+encodes (see §4.9).
 
 The cache root is whatever you set in **Cache directory** (Generation card
 on the dashboard). Empty = Jellyfin's default cache path
@@ -223,15 +237,16 @@ on first scrub.
 
 1. Waits 30 s so Jellyfin's own boot work and any active playback's
    segment ffmpeg get a head start.
-2. Walks the cache root for directories containing `iframe.m4s.tmp` but
-   missing either `iframe.m4s` or `.source-mtime` — signs of an encode
-   that didn't complete.
+2. Walks the cache root for directories without a valid entry that
+   contain `iframe.m4s.tmp` (the encode that was running) or `.queued`
+   (an encode that was still waiting for a slot).
 3. Verifies the item still exists in the library; if not, leaves the
    orphan dir for the pruner.
 4. Calls `_cache.Warmup(itemId, isPriority: false)` to re-queue.
 
-Catches: plugin upgrades, Jellyfin crashes (OOM, panic), power failures,
-`kill -9`. Toggle on Generation card → **Resume interrupted encodes**
+Catches: normal restarts (plugin upgrades, Jellyfin updates, a dashboard
+restart), Jellyfin crashes (OOM, panic), power failures, `kill -9`. Before
+1.1.56 a normal stop deleted the partial file, so only crashes were resumed. Toggle on Generation card → **Resume interrupted encodes**
 (default on).
 
 ### 4.7 — Library scan adds a new item (opt-in)
@@ -252,6 +267,17 @@ fresh library import can fire thousands of ItemAdded events; the daily
 4 AM pre-generate task already handles uncached items overnight, so
 opting out just means new items get cached overnight instead of
 immediately.
+
+### 4.9 — Failures are remembered
+
+An item whose encode fails (a file ffmpeg cannot read, an unsupported disc
+folder, an encode that stopped advancing for 10 minutes) is recorded in
+`failures.json`. Automatic triggers — pre-generate, playback warmup, library
+add, startup resume — skip it until its back-off is over: 1 day after the
+first failure, then 3, 7 and 30 days. The record is dropped, and the item
+tried again at once, when the source file changes, when the plugin is
+updated, or when you click Generate for it on the dashboard. An unreachable
+source file is not a failure and is never recorded.
 
 ### 4.8 — Stale-encoder cleanup (prune phase 0)
 
@@ -386,15 +412,26 @@ encode on a Mac mini M2).
 `PruneTrickplayCacheTask` runs daily at 3 AM (configurable). Four phases,
 each gated independently:
 
-1. **Phase 0 — Stale / corrupt** (always on): evicts cache dirs where
-   `TryGetCached` returns null. Catches old-encoder-tag entries and
-   half-written `.tmp` orphans for items that no longer exist.
-2. **Phase 1 — Orphans** (`PruneOrphans`, default on): evicts cache dirs
-   whose item is no longer in the Jellyfin library.
+1. **Phase 0 — Stale / corrupt** (always on): evicts entries made by an
+   older encoder pipeline, damaged or half-written entries, and entries
+   whose source file was replaced. Entries whose source is merely
+   unreachable are kept. Safety stop: if more than a quarter of the cache
+   (and more than 10 entries) reports a replaced source in one run, those
+   are kept and a warning is logged — that pattern is a changed mount, not
+   edited films.
+2. **Phase 1 — Orphans** (`PruneOrphans`, default on): evicts entries whose
+   item has been gone from the library for 7 days. The delay is there
+   because Jellyfin drops items when part of a library folder goes offline
+   and restores them, with the same ids, when it returns.
 3. **Phase 2 — Age-based** (`MaxAgeDays`, default 90, `0` disables):
-   evicts entries unaccessed for N days.
+   evicts entries no client was served for N days.
 4. **Phase 3 — Size cap** (`MaxCacheGigabytes`, default `0` / disabled):
-   evicts least-recently-used entries until total size is under the cap.
+   evicts the least recently served entries until total size is under the cap.
+
+"Served" is the plugin's own `.last-served` marker, written when a client
+fetches the entry's playlist. File access times are not used (they are
+unreliable in both directions). An entry created by a version before 1.1.56
+has no marker; it counts as served at the first prune after the update.
 
 `TryEvict` is in-flight aware — it skips items currently being encoded
 (`_inflight` dictionary check) so eviction can never race regeneration.
@@ -414,7 +451,16 @@ Two endpoints are intercepted; everything else passes through untouched:
 - **`GET /Videos/{id}/main.m3u8`** — Jellyfin's single-variant playlist
   (used for stream-copy direct-stream scenarios). For SDR, plugin wraps
   the response as a synthetic master with one STREAM-INF (the original
-  media playlist) + one I-FRAME-STREAM-INF.
+  media playlist) + one I-FRAME-STREAM-INF. CODECS, RESOLUTION and
+  FRAME-RATE of that STREAM-INF are taken from Jellyfin's own master
+  playlist for the same request (its action is run in-process: no extra
+  HTTP request, no ffmpeg), so they describe what Jellyfin will deliver
+  whether it copies or transcodes and whichever audio track is selected.
+  If that cannot be obtained the playlist is passed through unchanged.
+
+The asset follows the **version being played**: a request with
+`MediaSourceId` naming an alternate version uses that version's own entry.
+The I-frame URI includes Jellyfin's Base URL when one is configured.
 
 **HDR/DV is intentionally pass-through.** The JellyseerTV iOS client
 builds its own synthetic master client-side via
@@ -518,15 +564,18 @@ Jellyfin plugin XML config.
 
 | Scenario | Result |
 |---|---|
-| You upgrade the plugin | New version installs; old keeps running until restart. On restart, in-flight ffmpegs killed; `.tmp` files stay on disk; auto-resume re-queues them ~30 s after boot. |
+| You upgrade the plugin | New version installs; old keeps running until restart. On restart, in-flight ffmpegs killed; the running and the queued items are re-queued ~30 s after boot. Existing entries stay valid. |
 | Jellyfin crashes (OOM / panic) | Same as upgrade-restart. Auto-resume catches it. |
 | Source video file is replaced | Stamp mtime no longer matches → next access invalidates the old cache → re-encode. |
 | You change `IframeWidth`, `IframeIntervalSeconds`, `IframeCrf`, `IframePreset` | Existing caches stay valid (encoder tag unchanged). New encodes use new settings. To regenerate everything, run the Pre-generate task or evict + generate. |
 | You change `WarmupDelaySeconds` | Takes effect immediately (next PlaybackStart event). |
-| You change `MaxConcurrentGenerations` | Takes effect on next plugin load (Jellyfin restart). |
+| You change `MaxConcurrentGenerations` | Takes effect at once: raising it starts waiting encodes, lowering it lets running encodes finish and starts no new one until the count is under the new limit. |
 | You change `Cache directory` | Old caches at the old path are orphaned (delete manually). New encodes write to the new path. |
 | You disable the plugin | Existing caches preserved on disk. Master-playlist injection stops; AVPlayer falls back to no trickplay. Re-enable to pick up where you left off. |
 | You evict an item via the dashboard | Cache directory deleted. Next access re-encodes from scratch. Eviction is in-flight aware: items currently encoding are silently skipped. |
+| You click Regenerate on a cached item | It is encoded again. The existing thumbnails keep serving until the new ones replace them; if the new encode fails they stay. |
+| The media drive or share is offline | Nothing is evicted or re-queued. Pre-generate reports the items as "unreachable source file". Everything works again when the files are back. |
+| A file cannot be encoded | Recorded once; retried after 1, 3, 7, then every 30 days, or at once when the file changes or you click Generate. |
 | Source has unusual codec or bit-depth probe is wrong | hwaccel decode fails; plugin retries with software decode and succeeds. One `[WRN]` line in the log; encode completes. |
 | Library scan adds 500 new items, **`Encode on library add` off** (default) | They appear in /Items with `cached=false`; not encoded until something triggers them (next 4 AM pre-gen run, manual Generate, or first playback). |
 | Library scan adds 500 new items, **`Encode on library add` on** | Each one fires `LibraryAddListener.OnItemAdded` and gets a Normal-priority Warmup. The slot manager processes them in submission order, capped by `MaxConcurrentGenerations`. Playback-triggered encodes still leapfrog them via the priority queue. |
