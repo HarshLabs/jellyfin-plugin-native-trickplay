@@ -502,7 +502,15 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
         // stream, and declared H.264 for a stream Jellyfin was transcoding to
         // HEVC, or AAC for a copied AC-3 track. Jellyfin's own master
         // playlist for the same request is built from the real decision.
-        var declared = await declaredTask.ConfigureAwait(false);
+        StreamDeclaration? declared = null;
+        try
+        {
+            declared = await declaredTask.WaitAsync(AskGrace).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            _logger.LogWarning("[NativeTrickplay] Jellyfin's stream declaration for {ItemId} did not arrive in time", itemId);
+        }
         if (declared is null)
         {
             _logger.LogInformation(
@@ -581,8 +589,13 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
         return sb.ToString();
     }
 
-    /// <summary>How long a wrap waits for Jellyfin's declaration before giving up.</summary>
-    private static readonly TimeSpan AskTimeout = TimeSpan.FromSeconds(3);
+    /// <summary>
+    /// How long a wrap still waits for Jellyfin's declaration once the
+    /// main.m3u8 action itself has finished. The two run side by side and
+    /// take about as long as each other (seconds, right after a server
+    /// start), so the wait is measured from the action's end, not its start.
+    /// </summary>
+    private static readonly TimeSpan AskGrace = TimeSpan.FromSeconds(2);
 
     /// <summary>
     /// Starts Jellyfin's own <c>GET /Videos/{id}/master.m3u8</c> action for the
@@ -634,9 +647,7 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
             {
                 work = Task.Run(() => AskJellyfinAsync(scopes, sub, routeData, action, itemId));
             }
-            return work.WaitAsync(AskTimeout).ContinueWith(
-                t => t.IsCompletedSuccessfully ? t.Result : (t.Exception is null ? null : (StreamDeclaration?)null),
-                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            return work;
         }
         catch (Exception ex)
         {
