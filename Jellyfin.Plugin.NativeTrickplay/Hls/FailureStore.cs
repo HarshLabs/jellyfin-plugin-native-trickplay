@@ -28,6 +28,16 @@ internal sealed class FailureStore
     private string? _path;
     private Dictionary<Guid, Entry> _entries = new();
 
+    /// <summary>Whether a failure is on record for this item.</summary>
+    public bool Has(string cacheRoot, Guid itemId)
+    {
+        lock (_lock)
+        {
+            Load(cacheRoot);
+            return _entries.ContainsKey(itemId);
+        }
+    }
+
     /// <summary>When this item may be tried again, or null if it may be tried now.</summary>
     public DateTime? RetryAfter(string cacheRoot, Guid itemId, long sourceTicks, DateTime nowUtc)
     {

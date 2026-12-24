@@ -507,9 +507,6 @@ public sealed class IframeAssetCache
 
             if (!PlaylistMatchesSegment(itemId, playlistInfo, segmentInfo))
             {
-                _logger.LogWarning(
-                    "[NativeTrickplay] cache invalid for {ItemId} ({Name}): playlist and segment file do not match (truncated or damaged) — will re-encode",
-                    itemId, item.Name);
                 return CacheState.Corrupt;
             }
 
@@ -577,6 +574,13 @@ public sealed class IframeAssetCache
         }
 
         _integrity[itemId] = (key.Item1, key.Item2, key.Item3, ok);
+        if (!ok)
+        {
+            // Logged once per damaged entry, not once per check.
+            _logger.LogWarning(
+                "[NativeTrickplay] cache entry {ItemId} is damaged: its playlist and segment file do not match (truncated or incomplete copy). It will be re-encoded.",
+                itemId);
+        }
         return ok;
     }
 
@@ -793,9 +797,11 @@ public sealed class IframeAssetCache
     /// </summary>
     public DateTime? RetryAfter(Guid itemId)
     {
+        var root = GetCacheRoot();
+        if (!_failures.Has(root, itemId)) return null; // the usual case: no source stat needed
         if (_libraryManager.GetItemById(itemId) is not BaseItem item || string.IsNullOrEmpty(item.Path)) return null;
         if (!TryGetSourceTicks(item.Path, out var ticks)) return null; // unreachable: let the encode report that
-        return _failures.RetryAfter(GetCacheRoot(), itemId, ticks, DateTime.UtcNow);
+        return _failures.RetryAfter(root, itemId, ticks, DateTime.UtcNow);
     }
 
     /// <summary>Drop failure records of items that left the library.</summary>
@@ -1268,7 +1274,19 @@ public sealed class IframeAssetCache
                 File.WriteAllText(stampPath, previousStamp);
                 throw;
             }
-            File.Move(tmpPlaylistPath, playlistPath, overwrite: true);
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    File.Move(tmpPlaylistPath, playlistPath, overwrite: true);
+                    break;
+                }
+                catch (IOException) when (attempt < 5)
+                {
+                    // A request is reading the old playlist this instant (Windows).
+                    await Task.Delay(200, ictk).ConfigureAwait(false);
+                }
+            }
             // Source path sidecar — lets ReclaimOrphans re-match this entry to
             // its item by exact path if the item's GUID ever changes (server
             // reinstall / DB rebuild / library move).
