@@ -128,6 +128,25 @@ public sealed class PreGenerateIframeAssetsTask : IScheduledTask
             }
         }
 
+        async Task Queue(BaseItem item)
+        {
+            var limit = Math.Max(1, Plugin.Instance?.Configuration.MaxConcurrentGenerations ?? 1);
+            while (running.Count >= limit)
+            {
+                var done = await Task.WhenAny(running).ConfigureAwait(false);
+                running.Remove(done);
+                await done.ConfigureAwait(false); // surfaces cancellation
+            }
+            running.Add(Encode(item));
+        }
+
+        // Entries that exist but look replaced or damaged. A few are simply
+        // re-encoded. A large share at once is held back, for the reason
+        // given in PruneTrickplayCacheTask: it usually means the storage
+        // changed, and re-encoding the library on that signal is the damage.
+        var suspect = new List<BaseItem>();
+        int withEntry = 0, held = 0;
+
         foreach (var item in items)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -136,9 +155,16 @@ public sealed class PreGenerateIframeAssetsTask : IScheduledTask
 
             if (string.IsNullOrEmpty(item.Path)) continue;
 
-            if (_cache.IsCached(item.Id))
+            var state = _cache.GetCacheState(item.Id);
+            if (state != CacheState.Missing) withEntry++;
+            if (state == CacheState.Valid)
             {
                 cached++;
+                continue;
+            }
+            if (state is CacheState.SourceChanged or CacheState.Corrupt)
+            {
+                suspect.Add(item);
                 continue;
             }
             // Mount offline: nothing to encode from, and nothing wrong with
@@ -149,21 +175,32 @@ public sealed class PreGenerateIframeAssetsTask : IScheduledTask
                 continue;
             }
 
-            var limit = Math.Max(1, Plugin.Instance?.Configuration.MaxConcurrentGenerations ?? 1);
-            while (running.Count >= limit)
+            await Queue(item).ConfigureAwait(false);
+        }
+
+        if (PruneTrickplayCacheTask.ExceedsMassChangeLimit(suspect.Count, withEntry))
+        {
+            held = suspect.Count;
+            _logger.LogWarning(
+                "[NativeTrickplay] pre-gen: {Count} of {Total} cached items look replaced or damaged at once — not re-encoding them automatically, "
+                + "because that pattern usually means the storage changed, not the films. They are rebuilt as they are played; "
+                + "to rebuild them all now, use Generate on the plugin page.",
+                suspect.Count, withEntry);
+        }
+        else
+        {
+            foreach (var item in suspect)
             {
-                var done = await Task.WhenAny(running).ConfigureAwait(false);
-                running.Remove(done);
-                await done.ConfigureAwait(false); // surfaces cancellation
+                cancellationToken.ThrowIfCancellationRequested();
+                await Queue(item).ConfigureAwait(false);
             }
-            running.Add(Encode(item));
         }
         await Task.WhenAll(running).ConfigureAwait(false);
 
         _logger.LogInformation(
             "[NativeTrickplay] pre-gen done: {Processed}/{Total} processed, {Generated} encoded, {Cached} already-cached, {Failed} failed, "
-            + "{BackedOff} waiting to be retried after an earlier failure, {Unreachable} with an unreachable source file",
-            processed, total, generated, cached, failed, backedOff, unreachable);
+            + "{BackedOff} waiting to be retried after an earlier failure, {Unreachable} with an unreachable source file, {Held} held back (mass change)",
+            processed, total, generated, cached, failed, backedOff, unreachable, held);
     }
 
     private static string FirstLine(string s)

@@ -45,6 +45,12 @@ public class Fake<T> : DispatchProxy where T : class
     }
 }
 
+/// <summary>A root folder with no libraries under it (the fake item query ignores the filter).</summary>
+public sealed class EmptyRoot : Folder
+{
+    public override IEnumerable<BaseItem> Children => [];
+}
+
 public sealed class FakeLifetime : IHostApplicationLifetime
 {
     public CancellationTokenSource Stopping { get; } = new();
@@ -109,6 +115,7 @@ public sealed class TestEnv : IDisposable
         {
             f.On["GetItemById"] = a => Items.GetValueOrDefault((Guid)a[0]!);
             f.On["GetItemList"] = _ => Items.Values.ToList();
+            f.On["GetUserRootFolder"] = _ => new EmptyRoot();
         });
         var mediaSources = Fake<IMediaSourceManager>.Create(f =>
         {
@@ -139,7 +146,7 @@ public sealed class TestEnv : IDisposable
     {
         var path = Path.Combine(MediaDir, Guid.NewGuid().ToString("N") + "-" + fileName);
         File.WriteAllText(path, "source");
-        var movie = new Movie { Id = Guid.NewGuid(), Path = path, Name = fileName, RunTimeTicks = TimeSpan.FromSeconds(6).Ticks };
+        var movie = new Movie { Id = Guid.NewGuid(), Path = path, Name = fileName, ForcedSortName = fileName, RunTimeTicks = TimeSpan.FromSeconds(6).Ticks };
         Items[movie.Id] = movie;
         Streams[movie.Id] =
         [

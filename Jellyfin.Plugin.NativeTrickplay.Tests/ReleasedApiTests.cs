@@ -178,6 +178,7 @@ public sealed class ReleasedApiTests : IDisposable
     {
         var primary = _env.AddMovie("primary.mkv");
         var version = _env.AddMovie("version.mkv");
+        primary.LinkedAlternateVersions = [new MediaBrowser.Controller.Entities.LinkedChild { ItemId = version.Id }];
         _env.AddReleasedEntry(primary);
         var versionDir = _env.AddReleasedEntry(version);
         File.AppendAllText(Path.Combine(versionDir, "iframe.m3u8"), "#THIS-IS-THE-VERSION\n#EXT-X-ENDLIST\n");

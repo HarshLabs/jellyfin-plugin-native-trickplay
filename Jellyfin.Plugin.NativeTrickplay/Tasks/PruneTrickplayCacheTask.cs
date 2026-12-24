@@ -36,8 +36,15 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
     /// <summary>Days an entry must have been without a library item before it is deleted.</summary>
     internal const int OrphanGraceDays = 7;
 
-    /// <summary>Up to this many replaced-source entries are always evicted, whatever their share.</summary>
-    internal const int SourceChangedFloor = 10;
+    /// <summary>Up to this many replaced or damaged entries are always handled, whatever their share.</summary>
+    internal const int MassChangeFloor = 10;
+
+    /// <summary>
+    /// True when so many entries look replaced or damaged in one run (more
+    /// than a quarter of the cache, and more than <see cref="MassChangeFloor"/>)
+    /// that the cause is more likely the storage than the films.
+    /// </summary>
+    internal static bool ExceedsMassChangeLimit(int suspect, int total) => suspect > Math.Max(MassChangeFloor, total / 4);
 
     public string Name => "Prune Native Trickplay Cache";
     public string Key => "PruneNativeTrickplayCache";
@@ -107,7 +114,7 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
         //
         // TryEvict is in-flight-aware (it skips items currently being
         // encoded), so concurrent regeneration is safe.
-        var sourceChanged = new List<CacheEntry>();
+        var suspect = new List<CacheEntry>();
         for (int i = 0; i < snapshot.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -119,9 +126,9 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
 
             var state = _cache.GetCacheState(entry.ItemId);
             if (state == CacheState.Valid) continue;
-            if (state == CacheState.SourceChanged)
+            if (state is CacheState.SourceChanged or CacheState.Corrupt)
             {
-                sourceChanged.Add(entry);
+                suspect.Add(entry);
                 continue;
             }
 
@@ -133,24 +140,28 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
             }
         }
 
-        // Safety stop. A handful of replaced files per night is normal. A
-        // large share of the library "changing" at once is far more likely a
-        // mount that now shows different timestamps (restored backup, moved
-        // storage, a share mounted with other options) than real edits — and
-        // deleting on that signal would cost days of re-encoding. Leave them:
-        // they are not served while stale, and each is overwritten in place
-        // when it is next encoded. (An encoder change is handled above and is
+        // Safety stop. A handful of replaced files or damaged entries per
+        // night is normal. A large share of the cache turning up "replaced"
+        // or "damaged" at once is far more likely a mount that now shows
+        // different timestamps or sizes (restored backup, moved storage, a
+        // share mounted with other options) than real change — and deleting
+        // on that signal would cost days of re-encoding. Leave them: they are
+        // not served, each is overwritten in place when its item is next
+        // played or an admin generates it, and they are valid again by
+        // themselves if the mount goes back to normal. The pre-generate task
+        // applies the same rule. (An encoder change is handled above and is
         // not limited: there every entry really is obsolete.)
-        if (sourceChanged.Count > Math.Max(SourceChangedFloor, snapshot.Count / 4))
+        if (ExceedsMassChangeLimit(suspect.Count, snapshot.Count))
         {
             _logger.LogWarning(
-                "[NativeTrickplay] phase 0: {Count} of {Total} entries report a changed source file at once — keeping them. "
-                + "If the media was really replaced they are re-encoded as they are played or pre-generated.",
-                sourceChanged.Count, snapshot.Count);
+                "[NativeTrickplay] phase 0: {Count} of {Total} entries look replaced or damaged at once — keeping them, because that pattern "
+                + "usually means the storage changed, not the films. They are rebuilt as their items are played; "
+                + "to rebuild them all now, use Generate on the plugin page.",
+                suspect.Count, snapshot.Count);
         }
         else
         {
-            foreach (var entry in sourceChanged)
+            foreach (var entry in suspect)
             {
                 if (_cache.TryEvict(entry.ItemId))
                 {

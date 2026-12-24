@@ -17,6 +17,10 @@ public sealed class NewBehaviourTests : IDisposable
         new PruneTrickplayCacheTask(_env.Cache, _env.Library, NullLogger<PruneTrickplayCacheTask>.Instance)
             .ExecuteAsync(new Progress<double>(), CancellationToken.None);
 
+    private Task PreGenerate() =>
+        new PreGenerateIframeAssetsTask(_env.Library, _env.Cache, NullLogger<PreGenerateIframeAssetsTask>.Instance)
+            .ExecuteAsync(new Progress<double>(), CancellationToken.None);
+
     // ---- upgrade from 1.1.55.0 ----
 
     [Fact]
@@ -69,7 +73,7 @@ public sealed class NewBehaviourTests : IDisposable
     [Fact]
     public async Task Many_sources_changing_at_once_are_kept_but_an_encoder_change_still_clears_everything()
     {
-        var changed = Enumerable.Range(0, PruneTrickplayCacheTask.SourceChangedFloor + 5).Select(_ => _env.AddMovie()).ToList();
+        var changed = Enumerable.Range(0, PruneTrickplayCacheTask.MassChangeFloor + 5).Select(_ => _env.AddMovie()).ToList();
         foreach (var m in changed)
         {
             _env.AddReleasedEntry(m);
@@ -86,6 +90,56 @@ public sealed class NewBehaviourTests : IDisposable
         Assert.Equal(CacheState.EncoderChanged, _env.Cache.GetCacheState(changed[0].Id));
         await Prune();
         Assert.All(changed, m => Assert.False(Directory.Exists(_env.EntryDir(m.Id))));
+    }
+
+    [Fact]
+    public async Task A_mass_change_is_neither_deleted_nor_re_encoded_by_the_nightly_tasks()
+    {
+        var changed = Enumerable.Range(0, PruneTrickplayCacheTask.MassChangeFloor + 5).Select(_ => _env.AddMovie()).ToList();
+        foreach (var m in changed)
+        {
+            _env.AddReleasedEntry(m);
+            File.SetLastWriteTimeUtc(m.Path, DateTime.UtcNow.AddHours(1));
+        }
+
+        await Prune();
+        await PreGenerate();
+
+        Assert.All(changed, m => Assert.True(Directory.Exists(_env.EntryDir(m.Id))));
+        Assert.Empty(_env.FfmpegCalls());
+
+        // The storage goes back to normal: everything is valid again, untouched.
+        foreach (var m in changed) File.SetLastWriteTimeUtc(m.Path, new DateTime(long.Parse(File.ReadAllText(Path.Combine(_env.EntryDir(m.Id), ".source-mtime")).Split(':')[0]), DateTimeKind.Utc));
+        Assert.All(changed, m => Assert.True(_env.Cache.IsCached(m.Id)));
+    }
+
+    [Fact]
+    public async Task A_few_replaced_or_damaged_entries_are_rebuilt_by_pre_generate()
+    {
+        var healthy = Enumerable.Range(0, 6).Select(_ => _env.AddMovie()).ToList();
+        foreach (var m in healthy) _env.AddReleasedEntry(m);
+        var replaced = _env.AddMovie();
+        _env.AddReleasedEntry(replaced);
+        File.SetLastWriteTimeUtc(replaced.Path, DateTime.UtcNow.AddHours(1));
+        var damaged = _env.AddMovie();
+        File.WriteAllText(Path.Combine(_env.AddReleasedEntry(damaged), "iframe.m3u8"), "#EXTM3U\n");
+
+        await PreGenerate();
+
+        Assert.Equal(2, _env.FfmpegCalls().Length);
+        Assert.True(_env.Cache.IsCached(replaced.Id));
+        Assert.True(_env.Cache.IsCached(damaged.Id));
+    }
+
+    [Fact]
+    public void A_media_source_id_of_another_item_is_not_accepted_as_a_version()
+    {
+        var movie = _env.AddMovie();
+        var other = _env.AddMovie("other.mkv");
+
+        Assert.Equal(movie.Id, _env.Cache.ResolvePlayedItem(movie.Id, other.Id.ToString("N"))!.Id);
+        Assert.Equal(movie.Id, _env.Cache.ResolvePlayedItem(movie.Id, "not-a-guid")!.Id);
+        Assert.Equal(movie.Id, _env.Cache.ResolvePlayedItem(movie.Id, null)!.Id);
     }
 
     [Fact]
@@ -260,6 +314,9 @@ public sealed class NewBehaviourTests : IDisposable
     [InlineData("#EXT-X-BYTERANGE:100@901\niframe.m4s\n#EXT-X-ENDLIST\n", 1000, false)]
     [InlineData("#EXT-X-BYTERANGE:100@900\niframe.m4s\n", 1000, false)]
     [InlineData("", 1000, false)]
+    // Playlists written on a Windows server end their lines with CR LF.
+    [InlineData("#EXT-X-BYTERANGE:100@900\r\niframe.m4s\r\n#EXT-X-ENDLIST\r\n", 1000, true)]
+    [InlineData("#EXT-X-BYTERANGE:100@901\r\niframe.m4s\r\n#EXT-X-ENDLIST\r\n", 1000, false)]
     public void Playlist_tail_check(string tail, long segmentLength, bool expected) =>
         Assert.Equal(expected, AssetInspector.TailIsConsistent(tail, segmentLength));
 

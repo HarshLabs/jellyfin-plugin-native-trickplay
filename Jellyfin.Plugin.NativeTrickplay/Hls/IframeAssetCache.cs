@@ -644,16 +644,41 @@ public sealed class IframeAssetCache
     /// </summary>
     public BaseItem? ResolvePlayedItem(Guid routeItemId, string? mediaSourceId)
     {
-        if (!string.IsNullOrEmpty(mediaSourceId)
+        var routeItem = _libraryManager.GetItemById(routeItemId);
+        if (routeItem is not null
+            && !string.IsNullOrEmpty(mediaSourceId)
             && Guid.TryParse(mediaSourceId, out var sourceId)
             && sourceId != routeItemId
             && _libraryManager.GetItemById(sourceId) is Video version
             && !version.IsFolder
-            && !string.IsNullOrEmpty(version.Path))
+            && !string.IsNullOrEmpty(version.Path)
+            && IsVersionOf(routeItem, sourceId))
         {
             return version;
         }
-        return _libraryManager.GetItemById(routeItemId);
+        return routeItem;
+    }
+
+    /// <summary>
+    /// Whether the id is one of the item's own media sources. Without this,
+    /// any item id could be named as "MediaSourceId" of any other item.
+    /// Only reached for a non-primary version, so the media-source list is
+    /// not built on the common path.
+    /// </summary>
+    private bool IsVersionOf(BaseItem item, Guid sourceId)
+    {
+        try
+        {
+            foreach (var source in item.GetMediaSources(false))
+            {
+                if (Guid.TryParse(source.Id, out var id) && id == sourceId) return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "[NativeTrickplay] could not list media sources of {ItemId}", item.Id);
+        }
+        return false;
     }
 
     // Last time each entry's ".last-served" marker was written, so a
