@@ -444,6 +444,29 @@ public sealed class IframeAssetCache
     /// </summary>
     public bool IsCached(Guid itemId) => GetCacheState(itemId, out _, out _) == CacheState.Valid;
 
+    /// <summary>
+    /// Makes sure Jellyfin's transcode folder and its marker file exist.
+    /// Jellyfin creates the marker the first time a stream request needs the
+    /// folder after a start (and after its cleanup task removed it), with an
+    /// unguarded "if missing, create": two stream requests arriving together
+    /// at that moment collide and one of them fails. The playlist filter runs
+    /// a second stream computation beside the real one, so it calls this
+    /// first. False when the folder cannot be prepared.
+    /// </summary>
+    public bool PrepareTranscodeFolder()
+    {
+        try
+        {
+            _serverConfig.GetTranscodePath();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "[NativeTrickplay] transcode folder could not be prepared");
+            return false;
+        }
+    }
+
     /// <summary>Path of an item's segment file (whether or not it exists).</summary>
     public string SegmentPathFor(Guid itemId) => Path.Combine(GetCacheRoot(), itemId.ToString("N"), "iframe.m4s");
 

@@ -124,7 +124,10 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
                 if (string.IsNullOrEmpty(session) || !MasterSeenSessions.ContainsKey(session))
                 {
                     var played = _cache.ResolvePlayedItem(itemId, http.Request.Query["MediaSourceId"].ToString());
-                    http.Items[DeclarationKey] = CanWrap(itemId, played)
+                    // PrepareTranscodeFolder: see its comment — without it the
+                    // two computations can collide on Jellyfin's marker file
+                    // right after a server start, failing the real request.
+                    http.Items[DeclarationKey] = CanWrap(itemId, played) && _cache.PrepareTranscodeFolder()
                         ? StartAskingJellyfin(http, itemId)
                         : Task.FromResult<StreamDeclaration?>(null);
                 }
@@ -206,7 +209,7 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
         {
             declaredTask = http.Items.TryGetValue(DeclarationKey, out var pending)
                 ? pending as Task<StreamDeclaration?>
-                : (CanWrap(itemId, played) ? StartAskingJellyfin(http, itemId) : null);
+                : (CanWrap(itemId, played) && _cache.PrepareTranscodeFolder() ? StartAskingJellyfin(http, itemId) : null);
             if (declaredTask is null || (declaredTask.IsCompletedSuccessfully && declaredTask.Result is null))
             {
                 await next().ConfigureAwait(false);
