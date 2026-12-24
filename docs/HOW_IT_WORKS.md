@@ -416,9 +416,12 @@ each gated independently:
    older encoder pipeline, damaged or half-written entries, and entries
    whose source file was replaced. Entries whose source is merely
    unreachable are kept. Safety stop: if more than a quarter of the cache
-   (and more than 10 entries) reports a replaced source in one run, those
-   are kept and a warning is logged — that pattern is a changed mount, not
-   edited films.
+   (and more than 10 entries) looks replaced or damaged in one run, those
+   are kept and a warning is logged — that pattern is changed storage, not
+   edited films. The pre-generate task applies the same rule and does not
+   re-encode them; they are rebuilt as their items are played, or all at
+   once with Generate on the plugin page, and they are valid again by
+   themselves if the storage goes back to normal.
 2. **Phase 1 — Orphans** (`PruneOrphans`, default on): evicts entries whose
    item has been gone from the library for 7 days. The delay is there
    because Jellyfin drops items when part of a library folder goes offline
@@ -457,6 +460,9 @@ Two endpoints are intercepted; everything else passes through untouched:
   HTTP request, no ffmpeg), so they describe what Jellyfin will deliver
   whether it copies or transcodes and whichever audio track is selected.
   If that cannot be obtained the playlist is passed through unchanged.
+  One refinement: Jellyfin prints H.264 High 10 (and 4:2:2, 4:4:4) as
+  Constrained Baseline; for a copied stream the exact profile is declared
+  instead (`avc1.6E…`), as 1.1.55 did.
 
 The asset follows the **version being played**: a request with
 `MediaSourceId` naming an alternate version uses that version's own entry.
