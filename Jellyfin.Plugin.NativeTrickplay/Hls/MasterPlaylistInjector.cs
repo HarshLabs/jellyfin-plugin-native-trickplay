@@ -11,7 +11,12 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.AspNetCore.Mvc.Infrastructure;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.NativeTrickplay.Hls;
@@ -50,6 +55,9 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter
 {
     private const string SkipMarker = "skipIframeInjection";
     private const string IframeMarker = "#EXT-X-I-FRAME-STREAM-INF";
+    // Marks the in-process request this filter makes to Jellyfin's own
+    // master.m3u8 action (see AskJellyfinAsync) so the filter lets it through.
+    private static readonly object SubRequestKey = new();
     // Conservative declared peak. Apple's spec table (§6.7) puts a 1080p H.264
     // 1fps I-frame variant around 580 kbps; 480p / 720p land much lower.
     // Declaring 1 Mbps comfortably covers any segment peak our encoder produces
@@ -96,6 +104,7 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter
 
         if (Plugin.Instance is null
             || !Plugin.Instance.Configuration.Enabled
+            || http.Items.ContainsKey(SubRequestKey)
             || (!isMaster && !isMain)
             || !path!.StartsWith("/Videos/", StringComparison.OrdinalIgnoreCase)
             || http.Request.Query.ContainsKey(SkipMarker))
@@ -120,6 +129,10 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter
         var playSessionId = http.Request.Query["PlaySessionId"].FirstOrDefault()
             ?? http.Request.Query["playSessionId"].FirstOrDefault();
         SweepStaleSessionsIfDue();
+
+        // The version being played owns the trickplay asset; the route id
+        // stays in every URL we emit so nothing changes for the client.
+        var played = _cache.ResolvePlayedItem(itemId, http.Request.Query["MediaSourceId"].ToString());
 
         // For main.m3u8: decide passthrough vs wrap based on whether the
         // master path was already taken. If we don't have a session id,
@@ -194,7 +207,7 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter
                         MasterSeenSessions[playSessionId] = DateTime.UtcNow;
                     return;
                 }
-                if (!TryAppendIframeVariant(bodyText, itemId, http.Request.QueryString.Value ?? string.Empty, out transformed))
+                if (!TryAppendIframeVariant(bodyText, itemId, played, http.Request, out transformed))
                 {
                     _logger.LogWarning(
                         "[NativeTrickplay] injector: cannot append I-FRAME variant for {ItemId} (item or media stream missing) — pass-through",
@@ -211,15 +224,17 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter
             }
             else if (wrapMain && isMediaContent)
             {
-                if (!TryWrapAsMaster(itemId, http.Request, out transformed))
+                var wrapped = await TryWrapAsMasterAsync(itemId, played, http).ConfigureAwait(false);
+                if (wrapped is null)
                 {
-                    _logger.LogInformation(
-                        "[NativeTrickplay] injector: NOT wrapping main.m3u8 for {ItemId} (HDR pass-through, no metadata)",
+                    _logger.LogDebug(
+                        "[NativeTrickplay] injector: NOT wrapping main.m3u8 for {ItemId} — pass-through",
                         itemId);
                     buffer.Position = 0;
                     await buffer.CopyToAsync(origBody, http.RequestAborted).ConfigureAwait(false);
                     return;
                 }
+                transformed = wrapped;
                 _logger.LogInformation(
                     "[NativeTrickplay] injector: wrapped main.m3u8 as synthetic master for {ItemId} session={Session} ({Bytes}B → {NewBytes}B)",
                     itemId, playSessionId ?? "(none)", bodyText.Length, transformed.Length);
@@ -281,31 +296,26 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter
         return Guid.TryParse(span[..slash], out itemId);
     }
 
-    private bool TryAppendIframeVariant(string master, Guid itemId, string queryString, out string output)
+    private bool TryAppendIframeVariant(string master, Guid itemId, BaseItem? played, HttpRequest req, out string output)
     {
         output = string.Empty;
-        var item = _libraryManager.GetItemById(itemId);
-        if (item is null) return false;
+        if (played is null) return false;
 
         // Cache cold: do NOT advertise an iframe variant. The IframeHlsController
         // returns a valid-but-empty I-frames-only playlist on cache miss, which
-        // confuses some AVPlayer paths. Same rationale as TryWrapAsMaster's
+        // confuses some AVPlayer paths. Same rationale as TryWrapAsMasterAsync's
         // cache-cold check — returning false makes the caller pass the master
         // through unchanged. Trickplay deferred to the next session after
         // PlaybackWarmupService finishes generating the cache.
-        if (!_cache.IsCached(itemId))
+        if (!_cache.IsCached(played.Id))
         {
             _logger.LogInformation(
                 "[NativeTrickplay] TryAppendIframeVariant: iframe cache cold for {ItemId} — passing master.m3u8 through unchanged",
-                itemId);
+                played.Id);
             return false;
         }
 
-        var variant = _cache.IframeFormatFor(item);
-        // Look up source dimensions so the I-FRAME-STREAM-INF can declare an
-        // accurate RESOLUTION matching what the encoder actually outputs.
-        var (w, h) = GetIframeOutputDimensions(item);
-        var iframeLine = BuildIframeStreamInfLine(itemId, queryString, variant, w, h);
+        var iframeLine = BuildIframeStreamInfLine(itemId, played, req);
 
         var sb = new StringBuilder(master.Length + iframeLine.Length + 2);
         sb.Append(master);
@@ -315,11 +325,14 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter
         return true;
     }
 
-    private (int Width, int Height) GetIframeOutputDimensions(BaseItem item)
+    /// <summary>
+    /// Frame size to declare when the asset itself cannot be read: the
+    /// configured height and the source's aspect ratio.
+    /// </summary>
+    private static (int Width, int Height) EstimateIframeDimensions(BaseItem item)
     {
-        var sources = item.GetMediaSources(false);
-        var video = sources?.FirstOrDefault()?.MediaStreams?.FirstOrDefault(s => s.Type == MediaStreamType.Video);
-        var cfgHeight = Plugin.Instance?.Configuration.IframeWidth ?? 320;
+        var video = item.GetMediaStreams()?.FirstOrDefault(s => s.Type == MediaStreamType.Video);
+        var cfgHeight = EncodeSettings.Height(Plugin.Instance?.Configuration ?? new PluginConfiguration());
         if (video?.Width is not > 0 || video.Height is not > 0)
         {
             // Source dimensions unknown — emit a conservative 16:9 fallback.
@@ -332,54 +345,57 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter
 
     private static int RoundEven(int n) => (n / 2) * 2;
 
-    private static string BuildIframeStreamInfLine(
-        Guid itemId, string queryString, IframeVariant variant, int width, int height)
+    private string BuildIframeStreamInfLine(Guid routeItemId, BaseItem played, HttpRequest req)
     {
         // Per Apple HLS Authoring Spec §6.16 the I-frame variant uses an SDR
         // H.264 codec string regardless of the primary's range. CodecString and
         // VideoRangeAttribute return the same values whether the source is SDR
         // or HDR (always avc1.4d0028 / SDR) — see IframeFormat.cs for why.
+        var variant = _cache.IframeFormatFor(played);
         var codec = IframeFormat.CodecString(variant);
         var range = IframeFormat.VideoRangeAttribute(variant);
+
+        // Declare what is on disk. RESOLUTION used to be recomputed from the
+        // current height setting, so an asset encoded at 320 was announced as
+        // 480 after the setting changed. BANDWIDTH keeps its 1 Mbit/s floor
+        // (what every shipped version declared) and rises only for an asset
+        // whose measured peak is higher — a large, low-CRF thumbnail size.
+        var info = _cache.GetAssetInfo(played.Id);
+        var (width, height) = info is { Width: > 0, Height: > 0 }
+            ? (info.Width, info.Height)
+            : EstimateIframeDimensions(played);
+        var bandwidth = Math.Max(IframeBandwidth, info?.PeakBitsPerSecond ?? 0);
+
+        // PathBase is Jellyfin's "Base URL" (empty for most servers, so the
+        // URI is then exactly what earlier versions emitted). Without it the
+        // absolute path skipped the base and landed on the web UI redirect.
         return string.Create(CultureInfo.InvariantCulture,
-            $"#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH={IframeBandwidth},AVERAGE-BANDWIDTH={IframeBandwidth},VIDEO-RANGE={range},CODECS=\"{codec}\",RESOLUTION={width}x{height},URI=\"/Videos/{itemId:N}/iframe.m3u8{queryString}\"");
+            $"#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH={bandwidth},AVERAGE-BANDWIDTH={bandwidth},VIDEO-RANGE={range},CODECS=\"{codec}\",RESOLUTION={width}x{height},URI=\"{req.PathBase.Value}/Videos/{routeItemId:N}/iframe.m3u8{req.QueryString.Value}\"");
     }
 
     /// <summary>
     /// Construct a synthetic multivariant playlist that wraps the original
     /// media playlist as the primary variant + appends our I-frame variant.
-    /// Returns false when we cannot derive accurate STREAM-INF attributes
-    /// from the item's MediaStream metadata — caller passes through unchanged
-    /// in that case (HDR-safety: we never emit an inaccurate STREAM-INF for
-    /// HDR content, which would cause AVPlayer to refuse playback due to
-    /// codec mismatch).
+    /// Returns null whenever an accurate STREAM-INF cannot be had — the caller
+    /// then passes main.m3u8 through unchanged. A wrong declaration breaks
+    /// playback; a missing one only costs the thumbnails.
     /// </summary>
-    private bool TryWrapAsMaster(Guid itemId, HttpRequest req, out string output)
+    private async Task<string?> TryWrapAsMasterAsync(Guid itemId, BaseItem? played, HttpContext http)
     {
-        output = string.Empty;
-
+        var req = http.Request;
         var item = _libraryManager.GetItemById(itemId);
-        if (item is null)
+        if (item is null || played is null)
         {
             _logger.LogDebug("[NativeTrickplay] TryWrapAsMaster: item {ItemId} not in library", itemId);
-            return false;
+            return null;
         }
 
-        var msId = req.Query["MediaSourceId"].FirstOrDefault();
-        var sources = item.GetMediaSources(false);
-        var ms = (string.IsNullOrEmpty(msId)
-                ? sources?.FirstOrDefault()
-                : sources?.FirstOrDefault(s => string.Equals(s.Id, msId, StringComparison.OrdinalIgnoreCase)))
-            ?? sources?.FirstOrDefault();
-
-        var streams = ms?.MediaStreams;
-        var video = streams?.FirstOrDefault(s => s.Type == MediaStreamType.Video);
-        var audio = streams?.FirstOrDefault(s => s.Type == MediaStreamType.Audio);
-
+        // The played version's own stream data (what Jellyfin stored at scan).
+        var video = played.GetMediaStreams()?.FirstOrDefault(s => s.Type == MediaStreamType.Video);
         if (video is null)
         {
             _logger.LogDebug("[NativeTrickplay] TryWrapAsMaster: no video stream for {ItemId}", itemId);
-            return false;
+            return null;
         }
 
         // HDR/DV main.m3u8 fetches: pass through unchanged. HDR-aware clients
@@ -390,7 +406,7 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter
             _logger.LogDebug(
                 "[NativeTrickplay] TryWrapAsMaster: skipping HDR/DV item {ItemId} (range={Range}) — client is expected to wrap",
                 itemId, video.VideoRangeType);
-            return false;
+            return null;
         }
 
         // Cache cold: do NOT wrap or advertise an iframe variant. The
@@ -401,17 +417,38 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter
         // PlaybackWarmupService finishes generating the cache (T+30s,
         // background), the next playback session sees a hot cache and
         // gets the iframe variant for real trickplay.
-        if (!_cache.IsCached(itemId))
+        if (!_cache.IsCached(played.Id))
         {
             _logger.LogInformation(
                 "[NativeTrickplay] TryWrapAsMaster: iframe cache cold for {ItemId} — passing main.m3u8 through unchanged (trickplay deferred to next session after warmup completes)",
-                itemId);
-            return false;
+                played.Id);
+            return null;
         }
 
-        var ci = CultureInfo.InvariantCulture;
-        var iframeVariant = IframeFormat.FromVideoRange(video.VideoRangeType);
-        var (iframeW, iframeH) = GetIframeOutputDimensions(item);
+        // What will main.m3u8 deliver? Ask Jellyfin. Whether it copies or
+        // transcodes, to which codec, profile, level and size, and which
+        // audio track, depends on the request (bit-rate and size limits, the
+        // selected audio stream), on the user (transcoding permission) and on
+        // server settings (HEVC/AV1 encoding, audio seek strategy). Versions
+        // up to 1.1.55 re-derived that from the URL and the first audio
+        // stream, and declared H.264 for a stream Jellyfin was transcoding to
+        // HEVC, or AAC for a copied AC-3 track. Jellyfin's own master
+        // playlist for the same request is built from the real decision.
+        var declared = await AskJellyfinAsync(http, itemId).ConfigureAwait(false);
+        if (declared is null)
+        {
+            _logger.LogInformation(
+                "[NativeTrickplay] TryWrapAsMaster: could not get Jellyfin's stream declaration for {ItemId} — passing main.m3u8 through unchanged",
+                itemId);
+            return null;
+        }
+        if (!string.Equals(declared.VideoRange, "SDR", StringComparison.Ordinal) && declared.VideoRange is not null)
+        {
+            _logger.LogDebug(
+                "[NativeTrickplay] TryWrapAsMaster: Jellyfin declares VIDEO-RANGE={Range} for {ItemId} — pass-through",
+                declared.VideoRange, itemId);
+            return null;
+        }
 
         var origQs = req.QueryString.Value ?? string.Empty;
         var innerQs = AppendQueryParam(origQs, SkipMarker, "1");
@@ -429,20 +466,11 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter
         // metadata reports no bitrate at all (avg falls back to 8 Mbps, and
         // 3× that would still undersell a high-bitrate 4K remux's peaks).
         // AVERAGE-BANDWIDTH keeps the true average.
-        long avgBandwidth = ms?.Bitrate ?? video.BitRate ?? 8_000_000;
+        // The item's bit rate as its media source reports it: the stored
+        // total, else the sum of its streams.
+        long streamSum = played.GetMediaStreams()?.Where(s => !s.IsExternal).Sum(s => (long)(s.BitRate ?? 0)) ?? 0;
+        long avgBandwidth = played.TotalBitrate ?? (streamSum > 0 ? streamSum : video.BitRate ?? 8_000_000);
         long bandwidth = Math.Max(avgBandwidth * 3, 60_000_000);
-        // CRITICAL: codec strings must reflect what main.m3u8 actually serves.
-        // The URL's AudioCodec / VideoCodec params are preference LISTS; the
-        // delivered audio codec is the SOURCE codec whenever it's in the list
-        // and stream copy is allowed (Jellyfin copies), else the transcode
-        // target. BuildAudioCodecStringFromUrl models that decision.
-        var primaryCodec = BuildVideoCodecString(video, req.Query);
-        string videoCodec = primaryCodec.Codec;
-        string audioCodec = BuildAudioCodecStringFromUrl(req.Query, audio);
-        string? videoRange = MapVideoRange(video.VideoRangeType);
-        int? width = video.Width;
-        int? height = video.Height;
-        double? fps = video.RealFrameRate ?? video.AverageFrameRate;
 
         // Match Jellyfin's own master.m3u8 format exactly: plain STREAM-INF with
         // audio codec listed in CODECS. Do NOT emit EXT-X-MEDIA:TYPE=AUDIO with
@@ -455,7 +483,7 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter
         sb.AppendLine("#EXT-X-VERSION:6");
 
         var mediaUri = "main.m3u8" + innerQs;
-        AppendStreamInf(sb, bandwidth, avgBandwidth, videoRange, videoCodec, audioCodec, width, height, fps, mediaUri);
+        AppendStreamInf(sb, bandwidth, avgBandwidth, declared, declared.Codecs, mediaUri);
 
         // Apple TV refuses a variant whose CODECS declares an HEVC level above 5.0
         // (e.g. hvc1.1.6.L186.B0 from a 1080p24 x265 encode stamped "level 6.2"),
@@ -467,25 +495,80 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter
         // a second STREAM-INF, identical but declaring L150, pointing at the same
         // media playlist. Mirror it. Devices that accept the true level pick the
         // first line; devices that reject it fall through to the second instead of
-        // to the I-frames. Only SDR/Unknown range reaches this method (HDR passes
-        // through above), which matches Jellyfin's SDR-only condition.
-        if (primaryCodec.IsHevc && primaryCodec.Level > HevcLevelFallback)
+        // to the I-frames.
+        if (PlaylistText.TryLowerHevcLevel(declared.Codecs, HevcLevelFallback, out var fallbackCodecs, out var level))
         {
-            var fallbackCodec = BuildVideoCodecString(video, req.Query, HevcLevelFallback).Codec;
-            AppendStreamInf(sb, bandwidth, avgBandwidth, videoRange, fallbackCodec, audioCodec, width, height, fps, mediaUri);
+            AppendStreamInf(sb, bandwidth, avgBandwidth, declared, fallbackCodecs, mediaUri);
             _logger.LogInformation(
-                "[NativeTrickplay] TryWrapAsMaster: HEVC level {Level} > {Max} for {ItemId} — added L{Max} fallback variant ({Fallback})",
-                primaryCodec.Level, HevcLevelFallback, itemId, fallbackCodec);
+                "[NativeTrickplay] TryWrapAsMaster: HEVC level {Level} > {Max} for {ItemId} — added fallback variant ({Fallback})",
+                level, HevcLevelFallback, itemId, fallbackCodecs);
         }
 
-        var iframeLine = BuildIframeStreamInfLine(itemId, origQs, iframeVariant, iframeW, iframeH);
+        var iframeLine = BuildIframeStreamInfLine(itemId, played, req);
         sb.AppendLine(iframeLine);
 
-        output = sb.ToString();
         _logger.LogDebug(
-            "[NativeTrickplay] TryWrapAsMaster: built synthetic master for {ItemId} (primary CODECS=\"{VideoCodec},{AudioCodec}\", I-frame line: {IframeLine})",
-            itemId, videoCodec, audioCodec, iframeLine);
-        return true;
+            "[NativeTrickplay] TryWrapAsMaster: built synthetic master for {ItemId} (primary CODECS=\"{Codecs}\")",
+            itemId, declared.Codecs);
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Runs Jellyfin's own <c>GET /Videos/{id}/master.m3u8</c> action for the
+    /// current request, in process, and returns what its first variant
+    /// declares. No HTTP hop, no ffmpeg (the master action only computes the
+    /// stream state), and this filter lets the call through untouched. Any
+    /// surprise — action not found, non-200, unparsable — returns null.
+    /// </summary>
+    private async Task<StreamDeclaration?> AskJellyfinAsync(HttpContext http, Guid itemId)
+    {
+        try
+        {
+            var services = http.RequestServices;
+            var action = services.GetService<IActionDescriptorCollectionProvider>()?.ActionDescriptors.Items
+                .OfType<ControllerActionDescriptor>()
+                .FirstOrDefault(d => d.ActionName == "GetMasterHlsVideoPlaylist" && d.ControllerName == "DynamicHls");
+            var invokerFactory = services.GetService<IActionInvokerFactory>();
+            if (action is null || invokerFactory is null) return null;
+
+            var sub = new DefaultHttpContext { RequestServices = services, User = http.User };
+            sub.Items[SubRequestKey] = true;
+            sub.Request.Method = HttpMethods.Get;
+            sub.Request.Scheme = http.Request.Scheme;
+            sub.Request.Host = http.Request.Host;
+            sub.Request.PathBase = http.Request.PathBase;
+            sub.Request.Path = $"/Videos/{itemId:N}/master.m3u8";
+            // master.m3u8 requires MediaSourceId; main.m3u8 does not.
+            sub.Request.QueryString = http.Request.Query.ContainsKey("MediaSourceId")
+                ? http.Request.QueryString
+                : http.Request.QueryString.Add("MediaSourceId", itemId.ToString("N"));
+            foreach (var header in http.Request.Headers) sub.Request.Headers[header.Key] = header.Value;
+            using var body = new MemoryStream();
+            sub.Response.Body = body;
+
+            var routeData = new RouteData();
+            foreach (var kv in action.RouteValues) routeData.Values[kv.Key] = kv.Value;
+            routeData.Values["itemId"] = itemId.ToString("N");
+
+            // Jellyfin's helper reads the request through IHttpContextAccessor,
+            // which still points at the real (main.m3u8) request: same query,
+            // same user. Its one write there is an "Expires" response header;
+            // keep the real response exactly as the main.m3u8 action left it.
+            var hadExpires = http.Response.Headers.TryGetValue("Expires", out var expires);
+
+            await invokerFactory.CreateInvoker(new ActionContext(sub, routeData, action))!.InvokeAsync().ConfigureAwait(false);
+
+            if (hadExpires) http.Response.Headers["Expires"] = expires;
+            else http.Response.Headers.Remove("Expires");
+
+            if (sub.Response.StatusCode != StatusCodes.Status200OK) return null;
+            return PlaylistText.FirstStreamDeclaration(Encoding.UTF8.GetString(body.ToArray()));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "[NativeTrickplay] asking Jellyfin for the stream declaration failed for {ItemId}", itemId);
+            return null;
+        }
     }
 
     private static string AppendQueryParam(string queryString, string key, string value)
@@ -500,196 +583,26 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter
     /// and order match Jellyfin's own master.m3u8.
     /// </summary>
     private static void AppendStreamInf(
-        StringBuilder sb, long bandwidth, long avgBandwidth, string? videoRange,
-        string videoCodec, string audioCodec, int? width, int? height, double? fps, string mediaUri)
+        StringBuilder sb, long bandwidth, long avgBandwidth, StreamDeclaration declared, string codecs, string mediaUri)
     {
         var ci = CultureInfo.InvariantCulture;
         sb.Append("#EXT-X-STREAM-INF:");
         sb.Append(ci, $"BANDWIDTH={bandwidth}");
         sb.Append(ci, $",AVERAGE-BANDWIDTH={avgBandwidth}");
-        if (!string.IsNullOrEmpty(videoRange))
+        if (!string.IsNullOrEmpty(declared.VideoRange))
         {
-            sb.Append(ci, $",VIDEO-RANGE={videoRange}");
+            sb.Append(ci, $",VIDEO-RANGE={declared.VideoRange}");
         }
-        sb.Append(ci, $",CODECS=\"{videoCodec},{audioCodec}\"");
-        if (width is > 0 && height is > 0)
+        sb.Append(ci, $",CODECS=\"{codecs}\"");
+        if (!string.IsNullOrEmpty(declared.Resolution))
         {
-            sb.Append(ci, $",RESOLUTION={width}x{height}");
+            sb.Append(ci, $",RESOLUTION={declared.Resolution}");
         }
-        if (fps is > 0)
+        if (!string.IsNullOrEmpty(declared.FrameRate))
         {
-            sb.Append(ci, $",FRAME-RATE={fps.Value:F3}");
+            sb.Append(ci, $",FRAME-RATE={declared.FrameRate}");
         }
         sb.AppendLine();
         sb.AppendLine(mediaUri);
     }
-
-    /// <summary>Result of <see cref="BuildVideoCodecString"/>: the CODECS entry plus what it declared.</summary>
-    private readonly record struct VideoCodecEntry(string Codec, bool IsHevc, int Level);
-
-    private static VideoCodecEntry BuildVideoCodecString(MediaStream video, IQueryCollection query, int? levelOverride = null)
-    {
-        var ci = CultureInfo.InvariantCulture;
-
-        // Pick the codec from the URL (target after Jellyfin negotiation), not the
-        // source. Jellyfin sends VideoCodec=hevc,h264 as a preference list; the
-        // actual chosen codec is the one that has matching <codec>-level hints
-        // in the URL.
-        var urlList = (query["VideoCodec"].FirstOrDefault() ?? string.Empty)
-            .Split(',', StringSplitOptions.RemoveEmptyEntries);
-        // When Jellyfin will stream-copy, the delivered codec is the SOURCE codec whatever the
-        // list order (EncodingHelper.CanStreamCopyVideo: AllowVideoStreamCopy and the source codec
-        // in VideoCodec, within any <codec>-level / -videobitdepth / -profile limits). Declaring
-        // the first list entry instead labelled a copied 10-bit H.264 as hvc1 for a client that
-        // sends VideoCodec=hevc,h264, and AVPlayer configured the wrong decoder first (slow,
-        // timed-out start). The same rule the audio declaration already follows.
-        var sourceCodec = (video.Codec ?? string.Empty).ToLowerInvariant();
-        bool copiesSource = WillStreamCopyVideo(video, sourceCodec, urlList, query);
-
-        string? targetCodec = copiesSource ? sourceCodec : null;
-        if (targetCodec is null)
-        {
-            foreach (var c in urlList)
-            {
-                var name = c.Trim().ToLowerInvariant();
-                if (query.ContainsKey(name + "-level")) { targetCodec = name; break; }
-            }
-        }
-        // Fallbacks: first codec in list, then source MediaStream's codec.
-        targetCodec ??= urlList.FirstOrDefault()?.Trim().ToLowerInvariant();
-        targetCodec ??= sourceCodec;
-
-        var codec = targetCodec;
-        // A copied stream keeps the source's profile, level and bit depth; a transcode targets
-        // the URL hints, with the source as the fallback.
-        int level = levelOverride ?? (copiesSource ? 0 : TryParseInt(query[$"{codec}-level"].FirstOrDefault(), 0));
-        // The source level only describes the target when it is the same codec (an H.264
-        // level 51 is no HEVC level); otherwise the per-codec defaults below apply.
-        if (level == 0 && codec == sourceCodec) level = (int)Math.Round(video.Level ?? 0.0);
-        var profile = ((copiesSource ? video.Profile : query[$"{codec}-profile"].FirstOrDefault() ?? video.Profile) ?? string.Empty).ToLowerInvariant();
-        var bitDepthStr = copiesSource ? null : query[$"{codec}-videobitdepth"].FirstOrDefault();
-        var bitDepth = int.TryParse(bitDepthStr, out var bd) ? bd : (video.BitDepth ?? 8);
-
-        if (codec is "hevc" or "h265")
-        {
-            // hvc1.<profile_idc>.<profile_compat_flags>.L<level>.<constraint_flags>
-            // Main 8-bit  → profile_idc=1, compat=6
-            // Main10 10-bit → profile_idc=2, compat=4
-            int profileIdc = bitDepth >= 10 ? 2 : 1;
-            int compat = profileIdc == 2 ? 4 : 6;
-            int lvl = level > 0 ? level : 120;   // 4.0 fallback
-            return new VideoCodecEntry(string.Create(ci, $"hvc1.{profileIdc}.{compat:X}.L{lvl}.B0"), true, lvl);
-        }
-        if (codec is "av1")
-        {
-            return new VideoCodecEntry(bitDepth >= 10 ? "av01.0.05M.10" : "av01.0.05M.08", false, level);
-        }
-
-        // h264 / avc / fallback. avc1.PPCCLL hex.
-        // Jellyfin reports ffprobe's profile names ("High 10", "High 4:4:4 Predictive"); URL hints
-        // drop the spaces ("high10"). Compare without them.
-        int profileIdc264 = profile.Replace(" ", string.Empty, StringComparison.Ordinal) switch
-        {
-            "baseline" or "constrainedbaseline" => 0x42,
-            "main" => 0x4D,
-            "high10" or "high10intra" => 0x6E,
-            "high422" or "high4:2:2" or "high4:2:2intra" => 0x7A,
-            "high444" or "high4:4:4" or "high4:4:4predictive" or "high4:4:4intra" => 0xF4,
-            _ => bitDepth >= 10 ? 0x6E : 0x64 // high; a 10-bit stream with no profile name is High 10
-        };
-        int compat264 = profileIdc264 == 0x42 ? 0xE0 : 0x00;
-        int level264 = level > 0 ? level : 40; // 4.0
-        return new VideoCodecEntry(string.Create(ci, $"avc1.{profileIdc264:X2}{compat264:X2}{level264:X2}"), false, level264);
-    }
-
-    /// <summary>
-    /// Whether Jellyfin will copy the source video, per the request-visible conditions of
-    /// <c>EncodingHelper.CanStreamCopyVideo</c>: copy allowed, no burned-in subtitles, the source
-    /// codec in the requested list, and within any level, bit-depth and profile limits for it.
-    /// Conditions this layer can't see (interlacing, anamorphic, range) fall back to the list.
-    /// </summary>
-    private static bool WillStreamCopyVideo(MediaStream video, string sourceCodec, string[] urlList, IQueryCollection query)
-    {
-        if (sourceCodec.Length == 0) return false;
-        var allow = query["allowVideoStreamCopy"].FirstOrDefault() ?? query["AllowVideoStreamCopy"].FirstOrDefault();
-        if (string.Equals(allow, "false", StringComparison.OrdinalIgnoreCase)) return false;
-        var subtitleMethod = query["SubtitleMethod"].FirstOrDefault() ?? query["subtitleMethod"].FirstOrDefault();
-        if (string.Equals(subtitleMethod, "Encode", StringComparison.OrdinalIgnoreCase)) return false;
-        if (!urlList.Any(c => string.Equals(c.Trim(), sourceCodec, StringComparison.OrdinalIgnoreCase))) return false;
-
-        var maxLevel = TryParseInt(query[$"{sourceCodec}-level"].FirstOrDefault(), 0);
-        if (maxLevel > 0 && video.Level is double lvl && lvl > maxLevel) return false;
-        var maxDepth = TryParseInt(query[$"{sourceCodec}-videobitdepth"].FirstOrDefault(), 0);
-        if (maxDepth > 0 && video.BitDepth is int depth && depth > maxDepth) return false;
-        var profiles = (query[$"{sourceCodec}-profile"].FirstOrDefault() ?? string.Empty)
-            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (profiles.Length > 0 && !string.IsNullOrEmpty(video.Profile)
-            && !profiles.Contains(video.Profile.Replace(" ", string.Empty, StringComparison.Ordinal), StringComparer.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-        return true;
-    }
-
-    private static string BuildAudioCodecStringFromUrl(IQueryCollection query, MediaStream? sourceAudio)
-    {
-        // The URL's AudioCodec param is a PREFERENCE LIST, not the delivered
-        // codec. When the source codec appears in that list and audio stream
-        // copy isn't disabled, Jellyfin stream-copies — the delivered codec is
-        // the SOURCE codec regardless of list order. (Observed 2026-08-09: a
-        // client list of "flac,eac3,ac3,aac" over a stream-copied EAC3 source
-        // made this method declare fLaC; AVPlayer configures for the declared
-        // codec and the stream stalls unrecoverably with CoreMedia -15628.)
-        // Only when copy is impossible (source not in the list, or copy
-        // disabled) does the first list entry approximate the transcode target.
-        var urlList = (query["AudioCodec"].FirstOrDefault() ?? string.Empty)
-            .Split(',', StringSplitOptions.RemoveEmptyEntries)
-            .Select(c => c.Trim().ToLowerInvariant())
-            .ToArray();
-
-        var srcCodec = (sourceAudio?.Codec ?? string.Empty).ToLowerInvariant();
-        bool copyAllowed = !string.Equals(
-            query["allowAudioStreamCopy"].FirstOrDefault() ?? query["AllowAudioStreamCopy"].FirstOrDefault(),
-            "false",
-            StringComparison.OrdinalIgnoreCase);
-
-        string? codec;
-        if (copyAllowed && srcCodec.Length > 0 && urlList.Contains(srcCodec))
-        {
-            codec = srcCodec;
-        }
-        else
-        {
-            codec = urlList.FirstOrDefault();
-            if (string.IsNullOrEmpty(codec)) codec = srcCodec;
-        }
-
-        return codec switch
-        {
-            "eac3" => "ec-3",
-            "ac3" => "ac-3",
-            "flac" => "fLaC",
-            "alac" => "alac",
-            "opus" => "opus",
-            // Any other (dts, truehd, mlpa, vorbis, etc.) — AVPlayer can't decode
-            // these natively, so Jellyfin transcodes. If we end up here without an
-            // explicit URL hint, declare AAC as a safe lowest-common-denominator;
-            // even if the actual segment audio is AC-3/E-AC-3, AVPlayer fetches
-            // the variant and re-probes the bitstream.
-            _ => "mp4a.40.2"
-        };
-    }
-
-    private static int TryParseInt(string? s, int fallback) =>
-        int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : fallback;
-
-    private static string? MapVideoRange(VideoRangeType type) => type switch
-    {
-        VideoRangeType.SDR => "SDR",
-        VideoRangeType.HLG or VideoRangeType.DOVIWithHLG => "HLG",
-        VideoRangeType.HDR10 or VideoRangeType.HDR10Plus
-            or VideoRangeType.DOVIWithHDR10 or VideoRangeType.DOVIWithSDR
-            or VideoRangeType.DOVIWithEL => "PQ",
-        _ => null
-    };
 }

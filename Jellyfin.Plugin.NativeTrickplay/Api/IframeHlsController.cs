@@ -109,11 +109,18 @@ public sealed class IframeHlsController : ControllerBase
         {
             return NotFound();
         }
+        if (ResolvePlayed(itemId, item) is not BaseItem played)
+        {
+            return NotFound();
+        }
+        var isVersion = played.Id != itemId;
+        itemId = played.Id;
 
         var cached = _cache.TryGetCached(itemId);
         if (cached is not null)
         {
-            var auth = BuildAuthSuffix(Request);
+            _cache.MarkServed(itemId);
+            var auth = BuildAuthSuffix(Request, isVersion);
             var body = cached.PlaylistTemplate.Replace("{AUTH}", auth, StringComparison.Ordinal);
             _logger.LogInformation(
                 "[NativeTrickplay] iframe.m3u8 served for {ItemId} ({Bytes} bytes)",
@@ -178,9 +185,15 @@ public sealed class IframeHlsController : ControllerBase
         {
             return NotFound();
         }
+        if (ResolvePlayed(itemId, item) is not BaseItem played)
+        {
+            return NotFound();
+        }
+        itemId = played.Id;
 
-        var cached = _cache.TryGetCached(itemId);
-        if (cached is null)
+        // A scrub issues one range request per thumbnail: a presence check
+        // (no playlist read) and a Debug line are enough here.
+        if (!_cache.IsCached(itemId))
         {
             _logger.LogInformation(
                 "[NativeTrickplay] iframe.m4s requested for {ItemId} but no cache present — 404",
@@ -188,17 +201,41 @@ public sealed class IframeHlsController : ControllerBase
             return NotFound();
         }
 
-        var range = Request.Headers.Range.ToString();
-        _logger.LogInformation(
+        _logger.LogDebug(
             "[NativeTrickplay] iframe.m4s served for {ItemId} (range='{Range}')",
-            itemId, string.IsNullOrEmpty(range) ? "<none>" : range);
-        return PhysicalFile(cached.SegmentPath, "video/iso.segment", enableRangeProcessing: true);
+            itemId, Request.Headers.Range.ToString());
+        return PhysicalFile(_cache.SegmentPathFor(itemId), "video/iso.segment", enableRangeProcessing: true);
     }
 
-    private static string BuildAuthSuffix(HttpRequest request)
+    /// <summary>
+    /// The item whose file is being played: the version named by
+    /// <c>MediaSourceId</c> when the request carries one, else the route
+    /// item. A version must pass the same visibility check as the route item,
+    /// or a restricted user could name an allowed item in the path and a
+    /// forbidden one in the query.
+    /// </summary>
+    private BaseItem? ResolvePlayed(Guid routeItemId, BaseItem routeItem)
+    {
+        var played = _cache.ResolvePlayedItem(routeItemId, Request.Query["MediaSourceId"].ToString());
+        if (played is null || played.Id == routeItemId) return routeItem;
+        return CallerCanAccess(played) ? played : null;
+    }
+
+    /// <summary>
+    /// Query string for the segment URIs inside the playlist: the caller's
+    /// key and, when an alternate version is being played, its media source
+    /// id so the segment route resolves the same version as the playlist.
+    /// </summary>
+    private static string BuildAuthSuffix(HttpRequest request, bool isVersion)
     {
         var apiKey = (string?)request.Query["ApiKey"]
                      ?? (string?)request.Query["api_key"];
-        return string.IsNullOrEmpty(apiKey) ? string.Empty : "?ApiKey=" + Uri.EscapeDataString(apiKey);
+        var query = string.IsNullOrEmpty(apiKey) ? string.Empty : "?ApiKey=" + Uri.EscapeDataString(apiKey);
+        var mediaSourceId = request.Query["MediaSourceId"].ToString();
+        if (isVersion)
+        {
+            query += (query.Length == 0 ? "?" : "&") + "MediaSourceId=" + Uri.EscapeDataString(mediaSourceId);
+        }
+        return query;
     }
 }
