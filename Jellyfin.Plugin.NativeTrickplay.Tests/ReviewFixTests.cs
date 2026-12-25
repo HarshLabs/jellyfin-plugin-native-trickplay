@@ -340,6 +340,41 @@ public sealed class ReviewFixTests : IDisposable
     }
 
     [Fact]
+    public async Task A_folder_that_waits_to_be_put_back_counts_toward_the_mass_change_stop()
+    {
+        // Exactly as many sources look replaced as the stop still lets through...
+        var changed = Enumerable.Range(0, PruneTrickplayCacheTask.MassChangeFloor).Select(_ => _env.AddMovie()).ToList();
+        foreach (var m in changed)
+        {
+            _env.AddReleasedEntry(m);
+            File.SetLastWriteTimeUtc(m.Path, DateTime.UtcNow.AddHours(1));
+        }
+        // ...and one more entry is not usable either: all three of its files are set aside and cannot be put back.
+        var waiting = _env.AddReleasedEntry(_env.AddMovie());
+        foreach (var name in new[] { ".source-mtime", "iframe.m4s", "iframe.m3u8" })
+        {
+            File.Move(Path.Combine(waiting, name), Path.Combine(waiting, name + ".bak"));
+        }
+        var normal = IframeAssetCache.MoveOver;
+        IframeAssetCache.MoveOver = (from, to) =>
+        {
+            if (from.StartsWith(waiting, StringComparison.Ordinal)) throw new IOException("the file is in use");
+            normal(from, to);
+        };
+        try
+        {
+            await Prune();
+        }
+        finally
+        {
+            IframeAssetCache.MoveOver = normal;
+        }
+
+        Assert.All(changed, m => Assert.True(Directory.Exists(_env.EntryDir(m.Id)), "the stop did not count the waiting folder, and the others were deleted"));
+        Assert.Equal(3, Directory.GetFiles(waiting, "*.bak").Length);
+    }
+
+    [Fact]
     public async Task A_leftover_of_a_finished_publish_is_never_taken_for_the_previous_entry()
     {
         var movie = _env.AddMovie();

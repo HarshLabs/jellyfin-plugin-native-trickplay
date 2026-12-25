@@ -1177,14 +1177,21 @@ public sealed class IframeAssetCache
         catch (UnauthorizedAccessException) { return false; }
     }
 
-    /// <summary>Whether the entry's directory holds any finished asset file (segment, playlist or stamp).</summary>
+    /// <summary>
+    /// True when the folder holds any of an entry's three files, under its
+    /// own name or set aside (".bak"), or when that cannot be told. Such a
+    /// folder is a damaged or half-restored entry, not an empty leftover.
+    /// </summary>
     public bool HasAssetFiles(CacheEntry entry)
     {
         try
         {
-            return File.Exists(Path.Combine(entry.Directory, "iframe.m4s"))
-                || File.Exists(Path.Combine(entry.Directory, "iframe.m3u8"))
-                || File.Exists(Path.Combine(entry.Directory, ".source-mtime"));
+            foreach (var name in EntryFiles)
+            {
+                var path = Path.Combine(entry.Directory, name);
+                if (File.Exists(path) || File.Exists(path + SetAsideSuffix)) return true;
+            }
+            return false;
         }
         catch (IOException) { return true; }
         catch (UnauthorizedAccessException) { return true; }
