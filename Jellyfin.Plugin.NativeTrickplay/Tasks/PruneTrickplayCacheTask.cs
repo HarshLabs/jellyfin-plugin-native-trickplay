@@ -119,8 +119,8 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
         // Entries a safeguard has decided to keep in this run: unreadable
         // ones, a mass change, orphans inside their grace period. The age and
         // size phases below must not delete them either — otherwise the
-        // safeguard only chooses which phase does the deleting. A size cap
-        // can therefore be exceeded until they are resolved.
+        // safeguard only chooses which phase does the deleting. The one
+        // exception: orphans in grace count toward the size cap and go first.
         var protectedIds = new HashSet<Guid>();
         var graceOrphans = new List<(CacheEntry Entry, DateTime Since)>();
         for (int i = 0; i < snapshot.Count; i++)
@@ -228,7 +228,7 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
                 progress.Report(33.0 * (i + 1) / snapshot.Count);
             }
             _logger.LogInformation(
-                "[NativeTrickplay] phase 1 (orphans): evicted {Count} ({SizeMb} MB); {Waiting} more are kept until they have been orphaned for {Days} days",
+                "[NativeTrickplay] phase 1 (orphans): evicted {Count} ({SizeMb} MB); {Waiting} more are kept until they have been orphaned for {Days} days, unless the size cap needs the room",
                 orphans, orphanBytes / (1024 * 1024), waiting, OrphanGraceDays);
             _cache.ForgetFailuresOfRemovedItems();
         }
