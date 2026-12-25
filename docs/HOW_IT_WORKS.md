@@ -432,8 +432,11 @@ each gated independently:
    evicts the least recently served entries until total size is under the cap.
 
 Entries a safeguard keeps (unreadable entries, a mass change, orphans inside
-their 7 days) are also skipped by phases 2 and 3; a size cap can be exceeded
-until they are resolved. An entry that cannot be read (permission or I/O
+their 7 days) are also skipped by phases 2 and 3. The size cap applies to the
+entries that may be evicted: held entries are not counted against it and
+never cause a healthy entry to be evicted, and if the held entries alone
+exceed the cap, orphans give up the rest of their 7 days, longest-orphaned
+first — so the cache stays under twice the cap. An entry that cannot be read (permission or I/O
 error) is never deleted for that reason.
 
 **Jellyfin's own cache cleanup.** Jellyfin's "Clean Cache Directory" task

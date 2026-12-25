@@ -42,6 +42,12 @@ public sealed class ReviewFixTests : IDisposable
         public async Task InvokeAsync()
         {
             Calls.Add("master");
+            // Like Jellyfin's action, which requires this parameter.
+            if (!_context!.HttpContext.Request.Query.ContainsKey("MediaSourceId"))
+            {
+                _context.HttpContext.Response.StatusCode = 400;
+                return;
+            }
             await _context!.HttpContext.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(
                 "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,VIDEO-RANGE=SDR,CODECS=\"avc1.640028,ac-3\",RESOLUTION=1920x1080,FRAME-RATE=24\nmain.m3u8?x=1\n"));
         }
@@ -113,6 +119,80 @@ public sealed class ReviewFixTests : IDisposable
 
         Assert.DoesNotContain("#EXT-X-STREAM-INF", body);
         Assert.Contains("hls1/main/0.mp4", body);
+    }
+
+    [Fact]
+    public async Task A_single_version_film_is_wrapped_even_when_the_request_names_no_source()
+    {
+        var movie = _env.AddMovie();
+        _env.AddReleasedEntry(movie);
+
+        var (body, _) = await MainPlaylist(movie, "?PlaySessionId=s1");
+
+        Assert.Contains("#EXT-X-I-FRAME-STREAM-INF", body);
+    }
+
+    // ---- size cap and protected entries ----
+
+    private string AddEntryOfSize(BaseItem item, long megabytes)
+    {
+        var dir = _env.AddReleasedEntry(item);
+        using var pad = new FileStream(Path.Combine(dir, "pad.bin"), FileMode.Create);
+        pad.SetLength(megabytes * 1024 * 1024); // sparse: counts as size, uses no disk
+        return dir;
+    }
+
+    [Fact]
+    public async Task A_healthy_entry_is_not_evicted_to_make_room_for_a_protected_one()
+    {
+        _env.Config.MaxCacheGigabytes = 1;
+        var healthy = _env.AddMovie();
+        var healthyDir = AddEntryOfSize(healthy, 600);
+        var gone = _env.AddMovie();
+        var orphanDir = AddEntryOfSize(gone, 600);
+        _env.Items.Remove(gone.Id); // an orphan, inside its 7 days
+
+        await Prune();
+
+        Assert.True(Directory.Exists(healthyDir), "a healthy entry was evicted to make room for an orphan that cannot be evicted");
+        Assert.True(Directory.Exists(orphanDir));
+    }
+
+    [Fact]
+    public async Task Orphans_lose_their_grace_longest_orphaned_first_when_they_alone_exceed_the_cap()
+    {
+        _env.Config.MaxCacheGigabytes = 1;
+        var older = _env.AddMovie();
+        var olderDir = AddEntryOfSize(older, 600);
+        var newer = _env.AddMovie();
+        var newerDir = AddEntryOfSize(newer, 600);
+        File.WriteAllText(Path.Combine(olderDir, ".orphan-since"), DateTime.UtcNow.AddDays(-3).Ticks.ToString());
+        File.WriteAllText(Path.Combine(newerDir, ".orphan-since"), DateTime.UtcNow.AddDays(-1).Ticks.ToString());
+        _env.Items.Remove(older.Id);
+        _env.Items.Remove(newer.Id);
+
+        await Prune();
+
+        Assert.False(Directory.Exists(olderDir));
+        Assert.True(Directory.Exists(newerDir));
+    }
+
+    [Fact]
+    public void A_set_aside_file_that_cannot_be_put_back_is_kept()
+    {
+        var dir = Path.Combine(_env.Root, "restore");
+        Directory.CreateDirectory(dir);
+        var backup = Path.Combine(dir, "iframe.m4s.bak");
+        File.WriteAllText(backup, "previous segment");
+        var blocked = Path.Combine(dir, "iframe.m4s");
+        Directory.CreateDirectory(blocked); // the original name cannot be written
+
+        Assert.False(IframeAssetCache.PutBack(backup, blocked));
+        Assert.Equal("previous segment", File.ReadAllText(backup));
+
+        Directory.Delete(blocked);
+        Assert.True(IframeAssetCache.PutBack(backup, blocked));
+        Assert.False(File.Exists(backup));
     }
 
     // ---- 3: never beside the real action; never for live streams ----

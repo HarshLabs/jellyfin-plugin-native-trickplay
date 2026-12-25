@@ -122,6 +122,7 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
         // safeguard only chooses which phase does the deleting. A size cap
         // can therefore be exceeded until they are resolved.
         var protectedIds = new HashSet<Guid>();
+        var graceOrphans = new List<(CacheEntry Entry, DateTime Since)>();
         for (int i = 0; i < snapshot.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -203,6 +204,7 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
         {
             var graceCutoff = DateTime.UtcNow - TimeSpan.FromDays(OrphanGraceDays);
             int waiting = 0;
+            graceOrphans.Clear();
             for (int i = 0; i < snapshot.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -214,6 +216,7 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
                     {
                         waiting++;
                         protectedIds.Add(entry.ItemId);
+                        graceOrphans.Add((entry, _cache.OrphanedSince(entry)));
                     }
                     else if (_cache.TryEvict(entry.ItemId))
                     {
@@ -267,9 +270,34 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
         if (cfg.MaxCacheGigabytes > 0)
         {
             long capBytes = (long)cfg.MaxCacheGigabytes * 1024L * 1024L * 1024L;
+            // The cap is applied to the entries that may be evicted. Held
+            // entries are not counted against it: counting them made the
+            // task evict healthy entries to make room for ones it could not
+            // remove, and pre-generate then rebuilt those every night.
             long remainingBytes = snapshot
-                .Where(e => !evicted.Contains(e.ItemId))
+                .Where(e => !evicted.Contains(e.ItemId) && !protectedIds.Contains(e.ItemId))
                 .Sum(e => e.SizeBytes);
+
+            // So that held entries cannot grow without limit either: when
+            // they alone exceed the cap, orphans give up the rest of their
+            // grace period, longest-orphaned first. (Unreadable and
+            // mass-change entries are never deleted; they are entries the
+            // cap already allowed for before they were held.)
+            long heldBytes = snapshot
+                .Where(e => !evicted.Contains(e.ItemId) && protectedIds.Contains(e.ItemId))
+                .Sum(e => e.SizeBytes);
+            foreach (var (entry, _) in graceOrphans.OrderBy(o => o.Since))
+            {
+                if (heldBytes <= capBytes) break;
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_cache.TryEvict(entry.ItemId))
+                {
+                    evicted.Add(entry.ItemId);
+                    capped++;
+                    cappedBytes += entry.SizeBytes;
+                    heldBytes -= entry.SizeBytes;
+                }
+            }
 
             if (remainingBytes > capBytes)
             {

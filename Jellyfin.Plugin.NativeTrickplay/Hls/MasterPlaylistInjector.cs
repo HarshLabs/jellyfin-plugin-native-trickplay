@@ -632,7 +632,12 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter
             sub.Request.Host = http.Request.Host;
             sub.Request.PathBase = http.Request.PathBase;
             sub.Request.Path = $"/Videos/{itemId:N}/master.m3u8";
-            sub.Request.QueryString = http.Request.QueryString;
+            // Jellyfin's master action requires MediaSourceId; main.m3u8 does
+            // not. A request without one only gets this far for a title with
+            // a single source (CanWrap), whose id is the item's own.
+            sub.Request.QueryString = Guid.TryParse(http.Request.Query["MediaSourceId"].ToString(), out _)
+                ? http.Request.QueryString
+                : http.Request.QueryString.Add("MediaSourceId", itemId.ToString("N"));
             foreach (var header in http.Request.Headers) sub.Request.Headers[header.Key] = header.Value;
             sub.Connection.RemoteIpAddress = http.Connection.RemoteIpAddress;
 

@@ -1399,21 +1399,30 @@ public sealed class IframeAssetCache
             }
             finally
             {
-                if (!published && previousStamp is not null)
+                if (published)
                 {
+                    DeleteQuietly(segmentBackup);
+                    DeleteQuietly(playlistBackup);
+                }
+                else if (previousStamp is not null)
+                {
+                    // Put the previous entry back. A set-aside file that cannot
+                    // be moved back is left where it is (".bak"), never deleted.
+                    var restored = PutBack(segmentBackup, segmentPath) & PutBack(playlistBackup, playlistPath);
                     try
                     {
-                        if (File.Exists(segmentBackup)) File.Move(segmentBackup, segmentPath, overwrite: true);
-                        if (File.Exists(playlistBackup)) File.Move(playlistBackup, playlistPath, overwrite: true);
-                        File.WriteAllText(stampPath, previousStamp);
+                        if (restored) File.WriteAllText(stampPath, previousStamp);
                     }
                     catch (Exception restoreError) when (restoreError is IOException or UnauthorizedAccessException)
                     {
-                        _logger.LogWarning(restoreError, "[NativeTrickplay] could not put the previous entry for {ItemId} back", itemId);
+                        restored = false;
+                    }
+                    if (!restored)
+                    {
+                        _logger.LogWarning(
+                            "[NativeTrickplay] could not put the previous entry for {ItemId} back; its files are kept as .bak in {Dir}", itemId, dir);
                     }
                 }
-                DeleteQuietly(segmentBackup);
-                DeleteQuietly(playlistBackup);
             }
             _failures.Clear(cacheRoot, itemId);
 
@@ -1474,6 +1483,21 @@ public sealed class IframeAssetCache
 
             if (slotAcquired) ReleaseSlot();
         }
+    }
+
+    /// <summary>
+    /// Moves a set-aside file back to its original name. False when that was
+    /// not possible; the set-aside copy is then still there.
+    /// </summary>
+    internal static bool PutBack(string backup, string original)
+    {
+        try
+        {
+            if (File.Exists(backup)) File.Move(backup, original, overwrite: true);
+            return true;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
     }
 
     private static void DeleteQuietly(string path)
