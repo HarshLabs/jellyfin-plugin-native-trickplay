@@ -142,20 +142,58 @@ public sealed class ReviewFixTests : IDisposable
         return dir;
     }
 
+    private Task PreGenerate() =>
+        new PreGenerateIframeAssetsTask(_env.Library, _env.Cache, NullLogger<PreGenerateIframeAssetsTask>.Instance)
+            .ExecuteAsync(new Progress<double>(), CancellationToken.None);
+
     [Fact]
-    public async Task A_healthy_entry_is_not_evicted_to_make_room_for_a_protected_one()
+    public async Task Over_the_cap_orphans_go_first_and_healthy_entries_stay()
     {
+        // Cap 1 GB; orphans 950 MB (inside their 7 days), healthy 300 MB.
         _env.Config.MaxCacheGigabytes = 1;
         var healthy = _env.AddMovie();
-        var healthyDir = AddEntryOfSize(healthy, 600);
-        var gone = _env.AddMovie();
-        var orphanDir = AddEntryOfSize(gone, 600);
-        _env.Items.Remove(gone.Id); // an orphan, inside its 7 days
+        var healthyDir = AddEntryOfSize(healthy, 300);
+        var older = _env.AddMovie();
+        var olderDir = AddEntryOfSize(older, 500);
+        var newer = _env.AddMovie();
+        var newerDir = AddEntryOfSize(newer, 450);
+        File.WriteAllText(Path.Combine(olderDir, ".orphan-since"), DateTime.UtcNow.AddDays(-3).Ticks.ToString());
+        File.WriteAllText(Path.Combine(newerDir, ".orphan-since"), DateTime.UtcNow.AddDays(-1).Ticks.ToString());
+        _env.Items.Remove(older.Id);
+        _env.Items.Remove(newer.Id);
 
         await Prune();
 
-        Assert.True(Directory.Exists(healthyDir), "a healthy entry was evicted to make room for an orphan that cannot be evicted");
-        Assert.True(Directory.Exists(orphanDir));
+        Assert.True(Directory.Exists(healthyDir), "a healthy entry was evicted while orphans were still there");
+        Assert.False(Directory.Exists(olderDir), "the longest-orphaned entry should have made the room");
+        Assert.True(Directory.Exists(newerDir));
+        Assert.True(_env.Cache.EnumerateCache().Sum(e => e.SizeBytes) <= 1024L * 1024 * 1024, "the cache is still over its cap");
+
+        // Stable: a second night evicts nothing and pre-generate has nothing to rebuild.
+        await Prune();
+        await PreGenerate();
+        Assert.True(Directory.Exists(healthyDir));
+        Assert.True(Directory.Exists(newerDir));
+        Assert.Empty(_env.FfmpegCalls());
+    }
+
+    [Fact]
+    public async Task A_mass_change_with_a_full_cap_deletes_nothing()
+    {
+        _env.Config.MaxCacheGigabytes = 1;
+        var changed = Enumerable.Range(0, 15).Select(_ => _env.AddMovie()).ToList();
+        foreach (var m in changed)
+        {
+            AddEntryOfSize(m, 100); // 1.5 GB in all
+            File.SetLastWriteTimeUtc(m.Path, DateTime.UtcNow.AddHours(1));
+        }
+        var healthy = _env.AddMovie();
+        var healthyDir = AddEntryOfSize(healthy, 300);
+
+        await Prune();
+
+        Assert.All(changed, m => Assert.True(Directory.Exists(_env.EntryDir(m.Id))));
+        Assert.True(Directory.Exists(healthyDir));
     }
 
     [Fact]

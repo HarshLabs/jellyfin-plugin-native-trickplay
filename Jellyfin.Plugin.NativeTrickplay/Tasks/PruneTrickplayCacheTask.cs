@@ -270,47 +270,31 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
         if (cfg.MaxCacheGigabytes > 0)
         {
             long capBytes = (long)cfg.MaxCacheGigabytes * 1024L * 1024L * 1024L;
-            // The cap is applied to the entries that may be evicted. Held
-            // entries are not counted against it: counting them made the
-            // task evict healthy entries to make room for ones it could not
-            // remove, and pre-generate then rebuilt those every night.
-            long remainingBytes = snapshot
-                .Where(e => !evicted.Contains(e.ItemId) && !protectedIds.Contains(e.ItemId))
-                .Sum(e => e.SizeBytes);
-
-            // So that held entries cannot grow without limit either: when
-            // they alone exceed the cap, orphans give up the rest of their
-            // grace period, longest-orphaned first. (Unreadable and
-            // mass-change entries are never deleted; they are entries the
-            // cap already allowed for before they were held.)
-            long heldBytes = snapshot
-                .Where(e => !evicted.Contains(e.ItemId) && protectedIds.Contains(e.ItemId))
-                .Sum(e => e.SizeBytes);
-            foreach (var (entry, _) in graceOrphans.OrderBy(o => o.Since))
-            {
-                if (heldBytes <= capBytes) break;
-                cancellationToken.ThrowIfCancellationRequested();
-                if (_cache.TryEvict(entry.ItemId))
-                {
-                    evicted.Add(entry.ItemId);
-                    capped++;
-                    cappedBytes += entry.SizeBytes;
-                    heldBytes -= entry.SizeBytes;
-                }
-            }
+            // What counts toward the cap: healthy entries and orphans, grace
+            // or not — the 7 days protect an orphan only while there is room.
+            // Entries held by the mass-change stop and unreadable entries are
+            // not counted and never deleted here: they are temporary, and
+            // counting them would evict healthy entries in their place.
+            var orphanSince = graceOrphans.ToDictionary(o => o.Entry.ItemId, o => o.Since);
+            var counted = snapshot
+                .Where(e => !evicted.Contains(e.ItemId) && (!protectedIds.Contains(e.ItemId) || orphanSince.ContainsKey(e.ItemId)))
+                .ToList();
+            long remainingBytes = counted.Sum(e => e.SizeBytes);
 
             if (remainingBytes > capBytes)
             {
-                var lru = snapshot
-                    .Where(e => !evicted.Contains(e.ItemId) && !protectedIds.Contains(e.ItemId))
-                    .OrderBy(e => e.LastAccessUtc)
+                // Orphans go first, longest-orphaned first; then healthy
+                // entries, least recently served first.
+                var order = counted
+                    .OrderBy(e => orphanSince.ContainsKey(e.ItemId) ? 0 : 1)
+                    .ThenBy(e => orphanSince.TryGetValue(e.ItemId, out var since) ? since : e.LastAccessUtc)
                     .ToList();
                 int processed = 0;
-                foreach (var entry in lru)
+                foreach (var entry in order)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     processed++;
-                    progress.Report(66 + 33.0 * processed / Math.Max(1, lru.Count));
+                    progress.Report(66 + 33.0 * processed / Math.Max(1, order.Count));
 
                     if (remainingBytes <= capBytes) break;
                     if (_cache.TryEvict(entry.ItemId))
