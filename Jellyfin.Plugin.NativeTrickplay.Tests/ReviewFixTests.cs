@@ -220,17 +220,176 @@ public sealed class ReviewFixTests : IDisposable
     {
         var dir = Path.Combine(_env.Root, "restore");
         Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, ".source-mtime.bak"), "previous stamp");
         var backup = Path.Combine(dir, "iframe.m4s.bak");
         File.WriteAllText(backup, "previous segment");
+        File.WriteAllText(Path.Combine(dir, "iframe.m3u8"), "previous playlist, never set aside");
         var blocked = Path.Combine(dir, "iframe.m4s");
         Directory.CreateDirectory(blocked); // the original name cannot be written
 
-        Assert.False(IframeAssetCache.PutBack(backup, blocked));
+        Assert.False(IframeAssetCache.RestoreSetAside(dir));
         Assert.Equal("previous segment", File.ReadAllText(backup));
+        Assert.False(File.Exists(Path.Combine(dir, ".source-mtime")), "the stamp must come back last");
 
         Directory.Delete(blocked);
-        Assert.True(IframeAssetCache.PutBack(backup, blocked));
-        Assert.False(File.Exists(backup));
+        Assert.True(IframeAssetCache.RestoreSetAside(dir));
+        Assert.Equal("previous segment", File.ReadAllText(blocked));
+        Assert.Equal("previous stamp", File.ReadAllText(Path.Combine(dir, ".source-mtime")));
+        Assert.Equal("previous playlist, never set aside", File.ReadAllText(Path.Combine(dir, "iframe.m3u8")));
+        Assert.Empty(Directory.GetFiles(dir, "*.bak"));
+    }
+
+    [Fact]
+    public void A_finished_publish_is_never_rolled_back_by_set_aside_files_it_could_not_delete()
+    {
+        // The new stamp is in place; the set-aside copies of the entry before it are still there.
+        var dir = Path.Combine(_env.Root, "finished");
+        Directory.CreateDirectory(dir);
+        foreach (var name in new[] { ".source-mtime", "iframe.m4s", "iframe.m3u8" })
+        {
+            File.WriteAllText(Path.Combine(dir, name), "new " + name);
+            File.WriteAllText(Path.Combine(dir, name + ".bak"), "previous " + name);
+        }
+
+        Assert.True(IframeAssetCache.RestoreSetAside(dir));
+
+        Assert.Empty(Directory.GetFiles(dir, "*.bak"));
+        foreach (var name in new[] { ".source-mtime", "iframe.m4s", "iframe.m3u8" })
+        {
+            Assert.Equal("new " + name, File.ReadAllText(Path.Combine(dir, name)));
+        }
+    }
+
+    // A regenerate whose publish fails AND whose put-back fails: the segment
+    // cannot be moved back for as long as the returned action is not run.
+    private async Task<(string Dir, byte[] Previous, Action DiskWorksAgain)> RegenerateThatCannotBePutBack(BaseItem movie)
+    {
+        var dir = _env.AddReleasedEntry(movie);
+        // Extra bytes at the end keep the previous entry valid and make its
+        // segment different from the one a new encode writes.
+        File.AppendAllText(Path.Combine(dir, "iframe.m4s"), "previous generation");
+        Assert.True(_env.Cache.IsCached(movie.Id));
+        var playlist = Previous(dir);
+        // The sidecar cannot be written: publishing fails after the new segment and playlist are in place.
+        File.Delete(Path.Combine(dir, ".source-path"));
+        Directory.CreateDirectory(Path.Combine(dir, ".source-path"));
+        var normal = IframeAssetCache.MoveOver;
+        var stuck = Path.Combine(dir, "iframe.m4s.bak");
+        IframeAssetCache.MoveOver = (from, to) =>
+        {
+            if (from == stuck) throw new IOException("the file is in use");
+            normal(from, to);
+        };
+
+        await Assert.ThrowsAnyAsync<Exception>(() => _env.Cache.GetOrCreateAsync(movie.Id, isPriority: false, byAdmin: true, regenerate: true));
+
+        Assert.True(File.Exists(stuck));
+        Assert.False(_env.Cache.IsCached(movie.Id));
+        // The put-back was tried: the playlist, which could be moved, is back; the new segment is still in place.
+        Assert.False(File.Exists(Path.Combine(dir, "iframe.m3u8.bak")));
+        Assert.EndsWith("previous generation", File.ReadAllText(stuck));
+        Assert.False(File.ReadAllText(Path.Combine(dir, "iframe.m4s")).EndsWith("previous generation", StringComparison.Ordinal));
+        return (dir, playlist, () => IframeAssetCache.MoveOver = normal);
+    }
+
+    private static byte[] Previous(string dir) =>
+        [.. File.ReadAllBytes(Path.Combine(dir, "iframe.m3u8")), .. File.ReadAllBytes(Path.Combine(dir, "iframe.m4s")), .. File.ReadAllBytes(Path.Combine(dir, ".source-mtime"))];
+
+    [Fact]
+    public async Task Thumbnails_that_could_not_be_put_back_survive_the_nightly_cleanup_and_return_without_an_encode()
+    {
+        var movie = _env.AddMovie();
+        var (dir, previous, diskWorksAgain) = await RegenerateThatCannotBePutBack(movie);
+        try
+        {
+            await Prune();
+            Assert.True(File.Exists(Path.Combine(dir, "iframe.m4s.bak")), "the nightly cleanup deleted the set-aside thumbnails");
+            Assert.False(_env.Cache.TryEvictStale(movie.Id));
+
+            // Nothing is encoded over them either, not even by Generate on the plugin page.
+            await Assert.ThrowsAsync<IOException>(() => _env.Cache.GetOrCreateAsync(movie.Id, isPriority: false, byAdmin: true, regenerate: false));
+            Assert.Single(_env.FfmpegCalls());
+            Assert.True(File.Exists(Path.Combine(dir, "iframe.m4s.bak")));
+        }
+        finally
+        {
+            diskWorksAgain();
+        }
+
+        await Prune();
+
+        Assert.True(_env.Cache.IsCached(movie.Id), "the previous thumbnails did not come back");
+        Assert.Equal(previous, Previous(dir));
+        Assert.Empty(Directory.GetFiles(dir, "*.bak"));
+        Assert.Single(_env.FfmpegCalls()); // the failed regenerate; nothing since
+    }
+
+    [Fact]
+    public async Task Thumbnails_that_could_not_be_put_back_return_when_an_admin_clicks_Generate()
+    {
+        var movie = _env.AddMovie();
+        var (dir, previous, diskWorksAgain) = await RegenerateThatCannotBePutBack(movie);
+        diskWorksAgain();
+
+        await _env.Cache.GetOrCreateAsync(movie.Id, isPriority: false, byAdmin: true, regenerate: false);
+
+        Assert.True(_env.Cache.IsCached(movie.Id));
+        Assert.Equal(previous, Previous(dir));
+        Assert.Empty(Directory.GetFiles(dir, "*.bak"));
+        Assert.Single(_env.FfmpegCalls());
+    }
+
+    [Fact]
+    public async Task A_leftover_of_a_finished_publish_is_never_taken_for_the_previous_entry()
+    {
+        var movie = _env.AddMovie();
+        var dir = _env.AddReleasedEntry(movie);
+        var current = File.ReadAllBytes(Path.Combine(dir, "iframe.m3u8"));
+        // A ".bak" an earlier, finished publish could not delete, and still cannot.
+        var leftover = Path.Combine(dir, "iframe.m3u8.bak");
+        Directory.CreateDirectory(leftover);
+        File.WriteAllText(Path.Combine(leftover, "x"), "an older playlist");
+
+        // No new set-aside starts beside it, so the two can never be mixed up.
+        await Assert.ThrowsAsync<IOException>(() => _env.Cache.GetOrCreateAsync(movie.Id, isPriority: false, byAdmin: true, regenerate: true));
+        await Prune();
+
+        Assert.Empty(_env.FfmpegCalls());
+        Assert.True(_env.Cache.IsCached(movie.Id));
+        Assert.Equal(current, File.ReadAllBytes(Path.Combine(dir, "iframe.m3u8")));
+    }
+
+    [Fact]
+    public async Task Set_aside_thumbnails_of_a_film_that_left_the_library_are_removed_with_its_entry()
+    {
+        var movie = _env.AddMovie();
+        var (dir, _, diskWorksAgain) = await RegenerateThatCannotBePutBack(movie);
+        try
+        {
+            Assert.Contains(_env.Cache.EnumerateCache(), e => e.ItemId == movie.Id && e.SizeBytes >= new FileInfo(Path.Combine(dir, "iframe.m4s.bak")).Length);
+            File.WriteAllText(Path.Combine(dir, ".orphan-since"), DateTime.UtcNow.AddDays(-8).Ticks.ToString());
+            _env.Items.Remove(movie.Id);
+
+            await Prune();
+
+            Assert.False(Directory.Exists(dir), "set-aside files of a removed film were left behind");
+        }
+        finally
+        {
+            diskWorksAgain();
+        }
+    }
+
+    [Fact]
+    public async Task A_regenerate_that_succeeds_leaves_nothing_set_aside()
+    {
+        var movie = _env.AddMovie();
+        var dir = _env.AddReleasedEntry(movie);
+
+        await _env.Cache.GetOrCreateAsync(movie.Id, isPriority: false, byAdmin: true, regenerate: true);
+
+        Assert.True(_env.Cache.IsCached(movie.Id));
+        Assert.Empty(Directory.GetFiles(dir, "*.bak"));
     }
 
     // ---- 3: never beside the real action; never for live streams ----

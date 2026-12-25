@@ -1115,14 +1115,21 @@ public sealed class IframeAssetCache
         var newDir = Path.Combine(GetCacheRoot(), key);
         try
         {
-            if (Directory.Exists(newDir))
+            lock (_setAsideLock)
             {
-                // Candidates were filtered to items with no stamp, so anything
-                // here is an incomplete leftover — replace it with the
-                // finished orphan.
-                Directory.Delete(newDir, recursive: true);
+                // Looked at again under the lock a publish and a put-back
+                // hold: the item's own entry is waiting to be put back, or
+                // has become complete since the candidates were chosen.
+                if (HoldsSetAside(newDir) || ExistsOrThrow(Path.Combine(newDir, ".source-mtime"))) return false;
+                if (Directory.Exists(newDir))
+                {
+                    // Candidates were filtered to items with no stamp, so anything
+                    // here is an incomplete leftover — replace it with the
+                    // finished orphan.
+                    Directory.Delete(newDir, recursive: true);
+                }
+                Directory.Move(orphan.Directory, newDir);
             }
-            Directory.Move(orphan.Directory, newDir);
             File.WriteAllText(Path.Combine(newDir, ".source-path"), item.Path);
             File.Delete(Path.Combine(newDir, OrphanSinceFile));
             _logger.LogInformation(
@@ -1225,6 +1232,15 @@ public sealed class IframeAssetCache
         var cacheRoot = GetCacheRoot();
         var dir = Path.Combine(cacheRoot, key);
 
+        // A previous entry that an earlier failed publish could not put back
+        // comes back first, so it is served again without a new encode and
+        // is never encoded over.
+        if (!RestoreSetAside(dir))
+        {
+            _inflight.TryRemove(key, out _);
+            throw new IOException($"Set-aside thumbnails (.bak) of {itemId} in {dir} cannot be put back or cleared yet.");
+        }
+
         // Fast path: already cached and usable. Skipped for an explicit
         // regenerate, which replaces a valid entry.
         if (!regenerate && GetCacheState(itemId, out var cachedPlaylist, out var cachedSegment) == CacheState.Valid)
@@ -1236,6 +1252,12 @@ public sealed class IframeAssetCache
             // Warmup→GetOrCreate→fast-path-hit chain leaves the Lazy
             // permanently in _inflight, which TryEvict treats as
             // "currently encoding" and refuses to delete the cache.
+            // Leftovers of an encode that was interrupted while it published,
+            // whose previous entry has just been put back above. Removed while
+            // this call still owns the item.
+            DeleteQuietly(Path.Combine(dir, "iframe.m4s.tmp"));
+            DeleteQuietly(Path.Combine(dir, "iframe.m3u8.tmp"));
+            DeleteQuietly(Path.Combine(dir, QueuedFile));
             _inflight.TryRemove(key, out _);
             return new IframeAsset(
                 await File.ReadAllTextAsync(cachedPlaylist, ct).ConfigureAwait(false), cachedSegment);
@@ -1361,66 +1383,60 @@ public sealed class IframeAssetCache
                 itemId, probeSw.ElapsedMilliseconds, totalDuration, template.Length);
 
             // Publish. Everything new is on disk before anything old is
-            // touched, so a failure up to here leaves a previous entry (a
-            // regenerate) serving. The stamp is the validity marker: it goes
-            // first and comes back last, so no moment exists where an old
-            // playlist is "valid" next to a new segment file.
-            // Publish. Everything new is on disk before anything old is
             // touched. A previous valid entry (a regenerate) is set aside,
             // not overwritten, and put back if any step fails — a full disk
             // while writing the stamp, or Windows refusing to replace a file
             // a client is reading — so a failed regenerate never costs the
             // thumbnails that were there. The stamp is the validity marker:
-            // it goes first and comes back last.
+            // it goes first and comes back last. No stamp plus a set-aside
+            // stamp is what says "a previous entry is waiting to be put
+            // back": see RestoreSetAside for when putting back fails too.
             await File.WriteAllTextAsync(tmpPlaylistPath, template, ictk).ConfigureAwait(false);
-            string? previousStamp = File.Exists(stampPath) && File.Exists(segmentPath) && File.Exists(playlistPath)
-                ? await File.ReadAllTextAsync(stampPath, ictk).ConfigureAwait(false)
-                : null;
-            var segmentBackup = segmentPath + ".bak";
-            var playlistBackup = playlistPath + ".bak";
-            bool published = false;
-            try
+            lock (_setAsideLock)
             {
-                if (previousStamp is not null)
+                bool hadPrevious = false;
+                bool published = false;
+                try
                 {
-                    File.Move(segmentPath, segmentBackup, overwrite: true);
-                    File.Move(playlistPath, playlistBackup, overwrite: true);
-                }
-                File.Delete(stampPath);
-                File.Move(tmpSegmentPath, segmentPath, overwrite: true);
-                File.Move(tmpPlaylistPath, playlistPath, overwrite: true);
-                // Source path sidecar — lets ReclaimOrphans re-match this entry to
-                // its item by exact path if the item's GUID ever changes (server
-                // reinstall / DB rebuild / library move).
-                File.WriteAllText(Path.Combine(dir, ".source-path"), sourcePath);
-                TouchLastServed(dir, DateTime.UtcNow);
-                File.WriteAllText(stampPath, FormatStamp(sourceTicks, encoderTag));
-                published = true;
-            }
-            finally
-            {
-                if (published)
-                {
-                    DeleteQuietly(segmentBackup);
-                    DeleteQuietly(playlistBackup);
-                }
-                else if (previousStamp is not null)
-                {
-                    // Put the previous entry back. A set-aside file that cannot
-                    // be moved back is left where it is (".bak"), never deleted.
-                    var restored = PutBack(segmentBackup, segmentPath) & PutBack(playlistBackup, playlistPath);
-                    try
+                    // Nothing of an earlier publish may be lying around when
+                    // files are set aside again: it would be taken for theirs.
+                    if (!RestoreSetAside(dir)) throw new IOException($"Set-aside files in {dir} cannot be cleared.");
+                    hadPrevious = ExistsOrThrow(stampPath) && ExistsOrThrow(segmentPath) && ExistsOrThrow(playlistPath);
+                    if (hadPrevious)
                     {
-                        if (restored) File.WriteAllText(stampPath, previousStamp);
+                        MoveOver(stampPath, stampPath + SetAsideSuffix);
+                        MoveOver(segmentPath, segmentPath + SetAsideSuffix);
+                        MoveOver(playlistPath, playlistPath + SetAsideSuffix);
                     }
-                    catch (Exception restoreError) when (restoreError is IOException or UnauthorizedAccessException)
+                    else
                     {
-                        restored = false;
+                        File.Delete(stampPath);
                     }
-                    if (!restored)
+                    MoveOver(tmpSegmentPath, segmentPath);
+                    MoveOver(tmpPlaylistPath, playlistPath);
+                    // Source path sidecar — lets ReclaimOrphans re-match this entry to
+                    // its item by exact path if the item's GUID ever changes (server
+                    // reinstall / DB rebuild / library move).
+                    File.WriteAllText(Path.Combine(dir, ".source-path"), sourcePath);
+                    TouchLastServed(dir, DateTime.UtcNow);
+                    // Written beside and moved into place: the stamp is there whole or not at all.
+                    File.WriteAllText(stampPath + ".tmp", FormatStamp(sourceTicks, encoderTag));
+                    MoveOver(stampPath + ".tmp", stampPath);
+                    published = true;
+                }
+                finally
+                {
+                    DeleteQuietly(stampPath + ".tmp");
+                    if (published)
+                    {
+                        DiscardSetAside(dir);
+                    }
+                    else if (hadPrevious && !RestoreSetAside(dir))
                     {
                         _logger.LogWarning(
-                            "[NativeTrickplay] could not put the previous entry for {ItemId} back; its files are kept as .bak in {Dir}", itemId, dir);
+                            "[NativeTrickplay] could not put the previous entry for {ItemId} back; its files are kept as .bak in {Dir} "
+                            + "and are put back by the next nightly cleanup, or by Generate on the plugin page",
+                            itemId, dir);
                     }
                 }
             }
@@ -1485,19 +1501,123 @@ public sealed class IframeAssetCache
         }
     }
 
+    internal const string SetAsideSuffix = ".bak";
+    private static readonly string[] EntryFiles = [".source-mtime", "iframe.m4s", "iframe.m3u8"];
+    private static readonly object _setAsideLock = new();
+
+    /// <summary>Replaces <paramref name="to"/> with <paramref name="from"/>. A test can make it fail.</summary>
+    internal static Action<string, string> MoveOver { get; set; } = static (from, to) => File.Move(from, to, overwrite: true);
+
     /// <summary>
-    /// Moves a set-aside file back to its original name. False when that was
-    /// not possible; the set-aside copy is then still there.
+    /// Puts a set-aside previous entry back. One rule: the stamp decides.
+    /// A folder with a stamp holds a finished entry, and any ".bak" beside
+    /// it is a leftover that is removed. A folder with no stamp but a
+    /// set-aside one (".source-mtime.bak") holds a previous entry waiting to
+    /// be put back: each file that is still set aside replaces the file of
+    /// the same name (one that is not set aside is already the previous
+    /// one), and the stamp comes back last. The stamp is only ever moved
+    /// into place whole, never written in place, so it cannot be half
+    /// there. It can be repeated after a partial failure. False when a file
+    /// could not be moved, removed or looked at; everything set aside is
+    /// then still there.
     /// </summary>
-    internal static bool PutBack(string backup, string original)
+    internal static bool RestoreSetAside(string dir)
+    {
+        lock (_setAsideLock)
+        {
+            try
+            {
+                if (!ExistsOrThrow(dir)) return true;
+                if (!WaitsToBePutBack(dir))
+                {
+                    foreach (var name in EntryFiles) File.Delete(Path.Combine(dir, name + SetAsideSuffix));
+                    return true;
+                }
+                for (int i = EntryFiles.Length - 1; i >= 0; i--)
+                {
+                    var original = Path.Combine(dir, EntryFiles[i]);
+                    if (ExistsOrThrow(original + SetAsideSuffix)) MoveOver(original + SetAsideSuffix, original);
+                }
+                return true;
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+    }
+
+    /// <summary>No stamp, but a set-aside one: a previous entry is waiting to be put back.</summary>
+    private static bool WaitsToBePutBack(string dir) =>
+        !ExistsOrThrow(Path.Combine(dir, EntryFiles[0])) && ExistsOrThrow(Path.Combine(dir, EntryFiles[0] + SetAsideSuffix));
+
+    /// <summary>
+    /// Whether a file or folder is there. Unlike File.Exists, an error while looking
+    /// (permissions, I/O) is thrown and not reported as "not there".
+    /// </summary>
+    private static bool ExistsOrThrow(string path)
     {
         try
         {
-            if (File.Exists(backup)) File.Move(backup, original, overwrite: true);
+            File.GetAttributes(path);
             return true;
         }
-        catch (IOException) { return false; }
-        catch (UnauthorizedAccessException) { return false; }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+    }
+
+    /// <summary>
+    /// Puts back every set-aside previous entry in the cache. Returns the
+    /// items for which that is not possible yet.
+    /// </summary>
+    public HashSet<Guid> RestoreAllSetAside()
+    {
+        var stuck = new HashSet<Guid>();
+        var root = GetCacheRoot();
+        try
+        {
+            if (!Directory.Exists(root)) return stuck;
+            foreach (var dir in Directory.EnumerateDirectories(root))
+            {
+                if (Guid.TryParseExact(Path.GetFileName(dir), "N", out var itemId) && !RestoreSetAside(dir)) stuck.Add(itemId);
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return stuck;
+    }
+
+    /// <summary>
+    /// Phase 0 of the nightly cleanup: removes an entry that is stale or a
+    /// leftover, but never a folder that holds a set-aside previous entry.
+    /// The check and the removal happen under the lock a publish holds, so
+    /// a regenerate that fails at that moment cannot lose its files here.
+    /// </summary>
+    public bool TryEvictStale(Guid itemId)
+    {
+        lock (_setAsideLock)
+        {
+            // Judged again here: a put-back may have made it valid since the caller looked.
+            return !HoldsSetAside(Path.Combine(GetCacheRoot(), itemId.ToString("N")))
+                && GetCacheState(itemId) is not (CacheState.Valid or CacheState.Unknown)
+                && TryEvict(itemId);
+        }
+    }
+
+    /// <summary>True when the folder holds a set-aside previous entry, or that cannot be told.</summary>
+    private static bool HoldsSetAside(string dir)
+    {
+        try { return WaitsToBePutBack(dir); }
+        catch (IOException) { return true; }
+        catch (UnauthorizedAccessException) { return true; }
+    }
+
+    /// <summary>
+    /// A publish finished: the new stamp is in place, so the set-aside
+    /// files are leftovers. One that cannot be deleted now is removed by the
+    /// next RestoreSetAside, which must succeed before files are set aside again.
+    /// </summary>
+    private static void DiscardSetAside(string dir)
+    {
+        foreach (var name in EntryFiles) DeleteQuietly(Path.Combine(dir, name + SetAsideSuffix));
     }
 
     private static void DeleteQuietly(string path)

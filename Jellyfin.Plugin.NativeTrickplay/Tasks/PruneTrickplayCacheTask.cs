@@ -77,6 +77,18 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
         // deletion. Without this ordering, the first scheduled run after a
         // reinstall would silently delete the user's entire cache.
         _cache.KeepOutOfJellyfinCacheCleanup();
+        // A previous entry that a failed regenerate could not put back is put
+        // back before anything is matched, judged or measured. One that still
+        // cannot be put back is judged like any other entry below, but phase 0
+        // never deletes its folder (TryEvictStale); it stays an ordinary
+        // entry for the age and size phases.
+        var stuckSetAside = _cache.RestoreAllSetAside();
+        if (stuckSetAside.Count > 0)
+        {
+            _logger.LogWarning(
+                "[NativeTrickplay] set-aside thumbnails of {Count} item(s) still cannot be put back or cleared; kept for the next run",
+                stuckSetAside.Count);
+        }
         var reclaimed = _cache.ReclaimOrphans();
         if (reclaimed.Orphans > 0)
         {
@@ -150,7 +162,7 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
                 continue;
             }
 
-            if (_cache.TryEvict(entry.ItemId))
+            if (_cache.TryEvictStale(entry.ItemId))
             {
                 evicted.Add(entry.ItemId);
                 stale++;
@@ -182,7 +194,7 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
         {
             foreach (var entry in suspect)
             {
-                if (_cache.TryEvict(entry.ItemId))
+                if (_cache.TryEvictStale(entry.ItemId))
                 {
                     evicted.Add(entry.ItemId);
                     stale++;
