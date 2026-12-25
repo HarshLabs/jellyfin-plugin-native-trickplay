@@ -23,7 +23,9 @@ internal static class PlaylistText
             if (!line.StartsWith(StreamInf, StringComparison.Ordinal)) continue;
             var attributes = line[StreamInf.Length..];
             var codecs = Attribute(attributes, "CODECS");
-            if (string.IsNullOrEmpty(codecs)) return null;
+            // No CODECS, or one that names no video codec (Jellyfin could not
+            // build the video string): nothing to declare a video variant with.
+            if (string.IsNullOrEmpty(codecs) || !NamesVideo(codecs)) return null;
             return new StreamDeclaration(
                 codecs,
                 Attribute(attributes, "RESOLUTION"),
@@ -31,6 +33,24 @@ internal static class PlaylistText
                 Attribute(attributes, "VIDEO-RANGE"));
         }
         return null;
+    }
+
+    private static bool NamesVideo(string codecs)
+    {
+        foreach (var part in codecs.Split(','))
+        {
+            var codec = part.Trim();
+            if (codec.StartsWith("avc", StringComparison.OrdinalIgnoreCase)
+                || codec.StartsWith("hvc", StringComparison.OrdinalIgnoreCase)
+                || codec.StartsWith("hev", StringComparison.OrdinalIgnoreCase)
+                || codec.StartsWith("dvh", StringComparison.OrdinalIgnoreCase)
+                || codec.StartsWith("av01", StringComparison.OrdinalIgnoreCase)
+                || codec.StartsWith("vp09", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>Value of one attribute in an attribute list, unquoted; null when absent.</summary>

@@ -79,6 +79,9 @@ public sealed class TestEnv : IDisposable
     public FakeLifetime Lifetime { get; } = new();
     public IframeAssetCache Cache { get; }
 
+    /// <summary>Makes every library lookup throw, as a locked database would.</summary>
+    public bool LibraryFails { get; set; }
+
     public TestEnv(Action<PluginConfiguration>? configure = null)
     {
         Root = Path.Combine(Path.GetTempPath(), "nt-tests-" + Guid.NewGuid().ToString("N"));
@@ -113,7 +116,7 @@ public sealed class TestEnv : IDisposable
 
         Library = Fake<ILibraryManager>.Create(f =>
         {
-            f.On["GetItemById"] = a => Items.GetValueOrDefault((Guid)a[0]!);
+            f.On["GetItemById"] = a => LibraryFails ? throw new InvalidOperationException("database is locked") : Items.GetValueOrDefault((Guid)a[0]!);
             f.On["GetItemList"] = _ => Items.Values.ToList();
             f.On["GetUserRootFolder"] = _ => new EmptyRoot();
         });
@@ -123,7 +126,8 @@ public sealed class TestEnv : IDisposable
         });
         var serverConfig = Fake<IServerConfigurationManager>.Create(f =>
         {
-            f.On["GetConfiguration"] = a => (string)a[0]! == "encoding" ? new EncodingOptions() : null;
+            f.On["GetConfiguration"] = a => (string)a[0]! == "encoding" ? new EncodingOptions { TranscodingTempPath = Path.Combine(Root, "transcodes") } : null;
+            f.On["get_CommonApplicationPaths"] = _ => paths;
         });
         BaseItem.LibraryManager = Library;
         BaseItem.MediaSourceManager = mediaSources;
@@ -156,7 +160,9 @@ public sealed class TestEnv : IDisposable
         return movie;
     }
 
-    public string EntryDir(Guid itemId) => Path.Combine(CacheDir, itemId.ToString("N"));
+    public string EntryDir(Guid itemId) => Path.Combine(
+        string.IsNullOrEmpty(Config.CacheDirectory) ? Path.Combine(Root, "jf-cache", "native-trickplay") : CacheDir,
+        itemId.ToString("N"));
 
     /// <summary>
     /// Writes a finished cache entry exactly as 1.1.55.0 leaves it on disk:

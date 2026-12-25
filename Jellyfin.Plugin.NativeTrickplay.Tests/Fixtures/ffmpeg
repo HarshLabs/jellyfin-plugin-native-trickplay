@@ -18,6 +18,7 @@ esac
 case "$in" in
   *fail*) echo "Invalid data found when processing input" >&2; exit 1;;
   *hang*) : > "$out"; echo "out_time_us=1000000"; sleep 600; exit 0;;
+  *stuck*) : > "$out"; while :; do printf 'frame=1\nout_time_us=1000000\nout_time_ms=1000000\nout_time=00:00:01.000000\nprogress=continue\n'; sleep 0.1; done;;
   *slow*) sleep 0.4;;
 esac
 cp "$dir/iframe.m4s" "$out"

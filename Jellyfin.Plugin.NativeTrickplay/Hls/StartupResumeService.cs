@@ -81,6 +81,15 @@ public sealed class StartupResumeService : IHostedService, IDisposable
             }
             try
             {
+                // Before anything else can age: see the method's comment.
+                _cache.KeepOutOfJellyfinCacheCleanup();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[NativeTrickplay] could not refresh cache file times");
+            }
+            try
+            {
                 ResumeInterruptedEncodes();
             }
             catch (Exception ex)

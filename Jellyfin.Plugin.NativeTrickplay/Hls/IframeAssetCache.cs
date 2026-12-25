@@ -37,6 +37,11 @@ public enum CacheState
     EncoderChanged,
     /// <summary>Stamp unreadable, or playlist and segment file disagree.</summary>
     Corrupt,
+    /// <summary>
+    /// The entry could not be read (I/O or permission error). Nothing is
+    /// known about it, so it is neither served nor ever deleted on that basis.
+    /// </summary>
+    Unknown,
 }
 
 /// <summary>
@@ -444,29 +449,6 @@ public sealed class IframeAssetCache
     /// </summary>
     public bool IsCached(Guid itemId) => GetCacheState(itemId, out _, out _) == CacheState.Valid;
 
-    /// <summary>
-    /// Makes sure Jellyfin's transcode folder and its marker file exist.
-    /// Jellyfin creates the marker the first time a stream request needs the
-    /// folder after a start (and after its cleanup task removed it), with an
-    /// unguarded "if missing, create": two stream requests arriving together
-    /// at that moment collide and one of them fails. The playlist filter runs
-    /// a second stream computation beside the real one, so it calls this
-    /// first. False when the folder cannot be prepared.
-    /// </summary>
-    public bool PrepareTranscodeFolder()
-    {
-        try
-        {
-            _serverConfig.GetTranscodePath();
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "[NativeTrickplay] transcode folder could not be prepared");
-            return false;
-        }
-    }
-
     /// <summary>Path of an item's segment file (whether or not it exists).</summary>
     public string SegmentPathFor(Guid itemId) => Path.Combine(GetCacheRoot(), itemId.ToString("N"), "iframe.m4s");
 
@@ -550,12 +532,12 @@ public sealed class IframeAssetCache
         catch (IOException ex)
         {
             _logger.LogWarning(ex, "[NativeTrickplay] cache lookup IO error for {ItemId}", itemId);
-            return CacheState.Missing;
+            return CacheState.Unknown;
         }
         catch (UnauthorizedAccessException ex)
         {
             _logger.LogWarning(ex, "[NativeTrickplay] cache lookup access error for {ItemId}", itemId);
-            return CacheState.Missing;
+            return CacheState.Unknown;
         }
     }
 
@@ -702,16 +684,80 @@ public sealed class IframeAssetCache
         TouchLastServed(Path.Combine(GetCacheRoot(), itemId.ToString("N")), now);
     }
 
-    private static void TouchLastServed(string dir, DateTime now)
+    private static void TouchLastServed(string dir, DateTime now) =>
+        WriteMarkerTime(Path.Combine(dir, LastServedFile), now);
+
+    /// <summary>
+    /// A marker's time is its content (UTC ticks). The file's own mtime
+    /// cannot carry it: Jellyfin deletes cache files not modified for 30
+    /// days, so every file here has its mtime refreshed (see
+    /// <see cref="KeepOutOfJellyfinCacheCleanup"/>). A marker with no content
+    /// (written by a pre-release build) falls back to its mtime.
+    /// </summary>
+    private static DateTime? ReadMarkerTime(string path)
     {
         try
         {
-            var path = Path.Combine(dir, LastServedFile);
-            if (!File.Exists(path)) File.WriteAllBytes(path, Array.Empty<byte>());
-            File.SetLastWriteTimeUtc(path, now);
+            var info = new FileInfo(path);
+            if (!info.Exists) return null;
+            return long.TryParse(File.ReadAllText(path), NumberStyles.Integer, CultureInfo.InvariantCulture, out var ticks)
+                ? new DateTime(ticks, DateTimeKind.Utc)
+                : info.LastWriteTimeUtc;
         }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+        catch (ArgumentOutOfRangeException) { return null; }
+    }
+
+    private static void WriteMarkerTime(string path, DateTime time)
+    {
+        try { File.WriteAllText(path, time.Ticks.ToString(CultureInfo.InvariantCulture)); }
         catch (IOException) { /* best effort */ }
         catch (UnauthorizedAccessException) { /* best effort */ }
+    }
+
+    /// <summary>
+    /// Jellyfin's own "Clean Cache Directory" task (DeleteCacheFileTask) runs
+    /// every 24 hours and deletes every file under its cache folder whose
+    /// modification time is older than 30 days — including this plugin's
+    /// default cache, whose files are written once and then only read. A
+    /// thumbnail set used every evening was deleted a month after it was
+    /// made. Called from the plugin's daily tasks and at startup: gives every
+    /// file of every entry a fresh mtime once it is a week old. Nothing here
+    /// reads a file's mtime as information (the source stamp and the marker
+    /// times are file content). Only when the cache lives inside Jellyfin's
+    /// cache folder.
+    /// </summary>
+    public void KeepOutOfJellyfinCacheCleanup()
+    {
+        try
+        {
+            var root = Path.GetFullPath(GetCacheRoot());
+            var jellyfinCache = Path.GetFullPath(_paths.CachePath);
+            if (!root.StartsWith(jellyfinCache, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(root)) return;
+
+            var now = DateTime.UtcNow;
+            var stale = now - TimeSpan.FromDays(7);
+            foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(file) >= stale) continue;
+                    var name = Path.GetFileName(file);
+                    if (name is LastServedFile or OrphanSinceFile && ReadMarkerTime(file) is DateTime time)
+                    {
+                        WriteMarkerTime(file, time); // keeps its meaning, in content
+                    }
+                    File.SetLastWriteTimeUtc(file, now);
+                }
+                catch (IOException) { /* next file */ }
+                catch (UnauthorizedAccessException) { /* next file */ }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            _logger.LogDebug(ex, "[NativeTrickplay] could not refresh cache file times");
+        }
     }
 
     /// <summary>
@@ -902,7 +948,7 @@ public sealed class IframeAssetCache
                 {
                     var fi = new FileInfo(file);
                     size += fi.Length;
-                    if (fi.Name == LastServedFile) lastAccess = fi.LastWriteTimeUtc;
+                    if (fi.Name == LastServedFile) lastAccess = ReadMarkerTime(file) ?? DateTime.MinValue;
                     if (fi.Name == ".source-mtime") stampExists = true;
                 }
             }
@@ -1124,6 +1170,19 @@ public sealed class IframeAssetCache
         catch (UnauthorizedAccessException) { return false; }
     }
 
+    /// <summary>Whether the entry's directory holds any finished asset file (segment, playlist or stamp).</summary>
+    public bool HasAssetFiles(CacheEntry entry)
+    {
+        try
+        {
+            return File.Exists(Path.Combine(entry.Directory, "iframe.m4s"))
+                || File.Exists(Path.Combine(entry.Directory, "iframe.m3u8"))
+                || File.Exists(Path.Combine(entry.Directory, ".source-mtime"));
+        }
+        catch (IOException) { return true; }
+        catch (UnauthorizedAccessException) { return true; }
+    }
+
     internal const string OrphanSinceFile = ".orphan-since";
     internal const string QueuedFile = ".queued";
 
@@ -1138,13 +1197,8 @@ public sealed class IframeAssetCache
     public DateTime OrphanedSince(CacheEntry entry)
     {
         var path = Path.Combine(entry.Directory, OrphanSinceFile);
-        try
-        {
-            if (File.Exists(path)) return File.GetLastWriteTimeUtc(path);
-            File.WriteAllBytes(path, Array.Empty<byte>());
-        }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        if (ReadMarkerTime(path) is DateTime since) return since;
+        WriteMarkerTime(path, DateTime.UtcNow);
         return DateTime.UtcNow;
     }
 
@@ -1311,41 +1365,56 @@ public sealed class IframeAssetCache
             // regenerate) serving. The stamp is the validity marker: it goes
             // first and comes back last, so no moment exists where an old
             // playlist is "valid" next to a new segment file.
+            // Publish. Everything new is on disk before anything old is
+            // touched. A previous valid entry (a regenerate) is set aside,
+            // not overwritten, and put back if any step fails — a full disk
+            // while writing the stamp, or Windows refusing to replace a file
+            // a client is reading — so a failed regenerate never costs the
+            // thumbnails that were there. The stamp is the validity marker:
+            // it goes first and comes back last.
             await File.WriteAllTextAsync(tmpPlaylistPath, template, ictk).ConfigureAwait(false);
-            string? previousStamp = File.Exists(stampPath) ? await File.ReadAllTextAsync(stampPath, ictk).ConfigureAwait(false) : null;
-            File.Delete(stampPath);
+            string? previousStamp = File.Exists(stampPath) && File.Exists(segmentPath) && File.Exists(playlistPath)
+                ? await File.ReadAllTextAsync(stampPath, ictk).ConfigureAwait(false)
+                : null;
+            var segmentBackup = segmentPath + ".bak";
+            var playlistBackup = playlistPath + ".bak";
+            bool published = false;
             try
             {
+                if (previousStamp is not null)
+                {
+                    File.Move(segmentPath, segmentBackup, overwrite: true);
+                    File.Move(playlistPath, playlistBackup, overwrite: true);
+                }
+                File.Delete(stampPath);
                 File.Move(tmpSegmentPath, segmentPath, overwrite: true);
+                File.Move(tmpPlaylistPath, playlistPath, overwrite: true);
+                // Source path sidecar — lets ReclaimOrphans re-match this entry to
+                // its item by exact path if the item's GUID ever changes (server
+                // reinstall / DB rebuild / library move).
+                File.WriteAllText(Path.Combine(dir, ".source-path"), sourcePath);
+                TouchLastServed(dir, DateTime.UtcNow);
+                File.WriteAllText(stampPath, FormatStamp(sourceTicks, encoderTag));
+                published = true;
             }
-            catch (Exception) when (previousStamp is not null)
+            finally
             {
-                // Windows refuses to replace a file a client is reading.
-                // Nothing was replaced yet: put the old entry back in service.
-                File.WriteAllText(stampPath, previousStamp);
-                throw;
-            }
-            for (int attempt = 1; ; attempt++)
-            {
-                try
+                if (!published && previousStamp is not null)
                 {
-                    File.Move(tmpPlaylistPath, playlistPath, overwrite: true);
-                    break;
+                    try
+                    {
+                        if (File.Exists(segmentBackup)) File.Move(segmentBackup, segmentPath, overwrite: true);
+                        if (File.Exists(playlistBackup)) File.Move(playlistBackup, playlistPath, overwrite: true);
+                        File.WriteAllText(stampPath, previousStamp);
+                    }
+                    catch (Exception restoreError) when (restoreError is IOException or UnauthorizedAccessException)
+                    {
+                        _logger.LogWarning(restoreError, "[NativeTrickplay] could not put the previous entry for {ItemId} back", itemId);
+                    }
                 }
-                catch (IOException) when (attempt < 5)
-                {
-                    // A request is reading the old playlist this instant (Windows).
-                    await Task.Delay(200, ictk).ConfigureAwait(false);
-                }
+                DeleteQuietly(segmentBackup);
+                DeleteQuietly(playlistBackup);
             }
-            // Source path sidecar — lets ReclaimOrphans re-match this entry to
-            // its item by exact path if the item's GUID ever changes (server
-            // reinstall / DB rebuild / library move).
-            await File.WriteAllTextAsync(Path.Combine(dir, ".source-path"), sourcePath, ictk)
-                .ConfigureAwait(false);
-            TouchLastServed(dir, DateTime.UtcNow);
-            await File.WriteAllTextAsync(stampPath, FormatStamp(sourceTicks, encoderTag), ictk)
-                .ConfigureAwait(false);
             _failures.Clear(cacheRoot, itemId);
 
             _logger.LogInformation(
@@ -2435,7 +2504,18 @@ public sealed class IframeAssetCache
 
         using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         probeCts.CancelAfter(TimeSpan.FromMinutes(5));
-        var stdout = await RunProcessAsync(ffprobe, args, probeCts.Token, captureStdout: true).ConfigureAwait(false);
+        string stdout;
+        try
+        {
+            stdout = await RunProcessAsync(ffprobe, args, probeCts.Token, captureStdout: true).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // The probe's own limit, not a shutdown or an admin cancel: a
+            // failure of this item (recorded, backed off), not a cancellation
+            // that would end the whole nightly run.
+            throw new TimeoutException("ffprobe did not finish reading the encoded file within 5 minutes.");
+        }
         var ptsList = new List<double>(expectedCount);
         foreach (var raw in stdout.Split('\n'))
         {
@@ -2520,15 +2600,18 @@ public sealed class IframeAssetCache
             stdoutTask = Task.Run(async () =>
             {
                 var sb = captureStdout ? new System.Text.StringBuilder() : null;
-                string? lastPosition = null;
+                long furthest = long.MinValue;
                 string? line;
                 while ((line = await proc.StandardOutput.ReadLineAsync(token).ConfigureAwait(false)) is not null)
                 {
-                    // "Advancing" = the reported output position changed.
-                    if (line.StartsWith("out_time", StringComparison.Ordinal)
-                        && !string.Equals(line, lastPosition, StringComparison.Ordinal))
+                    // "Advancing" = the reported output position is further
+                    // than it has ever been. ffmpeg keeps printing progress
+                    // blocks while stuck, with the position repeated in three
+                    // spellings (out_time_us, out_time_ms, out_time); only
+                    // the numeric ones are read, and only an increase counts.
+                    if (ProgressPosition(line) is long position && position > furthest)
                     {
-                        lastPosition = line;
+                        furthest = position;
                         Volatile.Write(ref lastAdvance, Stopwatch.GetTimestamp());
                     }
                     try { stdoutLineCallback(line); }
@@ -2610,6 +2693,16 @@ public sealed class IframeAssetCache
             throw new InvalidOperationException($"{Path.GetFileName(fileName)} exited {proc.ExitCode}: {stderr}");
         }
         return stdout;
+    }
+
+    /// <summary>Microseconds of output from an ffmpeg <c>-progress</c> line, or null for any other line.</summary>
+    internal static long? ProgressPosition(string line)
+    {
+        ReadOnlySpan<char> value;
+        if (line.StartsWith("out_time_us=", StringComparison.Ordinal)) value = line.AsSpan("out_time_us=".Length);
+        else if (line.StartsWith("out_time_ms=", StringComparison.Ordinal)) value = line.AsSpan("out_time_ms=".Length);
+        else return null;
+        return long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var micros) ? micros : null;
     }
 
     /// <summary>

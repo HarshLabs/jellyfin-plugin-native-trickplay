@@ -82,6 +82,7 @@ public sealed class PreGenerateIframeAssetsTask : IScheduledTask
                 .OfType<Folder>().Select(f => f.Id).ToArray() ?? Array.Empty<Guid>(),
         };
 
+        _cache.KeepOutOfJellyfinCacheCleanup();
         var items = _libraryManager.GetItemList(query);
         var total = items.Count;
         _logger.LogInformation("[NativeTrickplay] pre-gen start: {Total} candidate items", total);
@@ -145,7 +146,7 @@ public sealed class PreGenerateIframeAssetsTask : IScheduledTask
         // given in PruneTrickplayCacheTask: it usually means the storage
         // changed, and re-encoding the library on that signal is the damage.
         var suspect = new List<BaseItem>();
-        int withEntry = 0, held = 0;
+        int withEntry = 0, held = 0, unreadable = 0;
 
         foreach (var item in items)
         {
@@ -160,6 +161,12 @@ public sealed class PreGenerateIframeAssetsTask : IScheduledTask
             if (state == CacheState.Valid)
             {
                 cached++;
+                continue;
+            }
+            if (state == CacheState.Unknown)
+            {
+                // The entry is there but could not be read: leave it alone.
+                unreadable++;
                 continue;
             }
             if (state is CacheState.SourceChanged or CacheState.Corrupt)
@@ -199,8 +206,8 @@ public sealed class PreGenerateIframeAssetsTask : IScheduledTask
 
         _logger.LogInformation(
             "[NativeTrickplay] pre-gen done: {Processed}/{Total} processed, {Generated} encoded, {Cached} already-cached, {Failed} failed, "
-            + "{BackedOff} waiting to be retried after an earlier failure, {Unreachable} with an unreachable source file, {Held} held back (mass change)",
-            processed, total, generated, cached, failed, backedOff, unreachable, held);
+            + "{BackedOff} waiting to be retried after an earlier failure, {Unreachable} with an unreachable source file, {Held} held back (mass change), {Unreadable} with an unreadable cache entry",
+            processed, total, generated, cached, failed, backedOff, unreachable, held, unreadable);
     }
 
     private static string FirstLine(string s)

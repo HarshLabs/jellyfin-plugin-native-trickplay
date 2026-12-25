@@ -159,7 +159,7 @@ public sealed class NewBehaviourTests : IDisposable
 
         _env.Items.Remove(movie.Id);
         await Prune();
-        File.SetLastWriteTimeUtc(Path.Combine(dir, ".orphan-since"), DateTime.UtcNow.AddDays(-PruneTrickplayCacheTask.OrphanGraceDays - 1));
+        File.WriteAllText(Path.Combine(dir, ".orphan-since"), DateTime.UtcNow.AddDays(-PruneTrickplayCacheTask.OrphanGraceDays - 1).Ticks.ToString());
         await Prune();
         Assert.False(Directory.Exists(dir));
     }

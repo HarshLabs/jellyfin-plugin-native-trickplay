@@ -52,15 +52,13 @@ namespace Jellyfin.Plugin.NativeTrickplay.Hls;
 /// saw our injection in the master — pass through. Without a prior
 /// master fetch, the client built its own URL — wrap.
 /// </summary>
-public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFilter
+public sealed class MasterPlaylistInjector : IAsyncResultFilter
 {
     private const string SkipMarker = "skipIframeInjection";
     private const string IframeMarker = "#EXT-X-I-FRAME-STREAM-INF";
     // Marks the in-process request this filter makes to Jellyfin's own
     // master.m3u8 action (see AskJellyfinAsync) so the filter lets it through.
     private static readonly object SubRequestKey = new();
-    // Where the action filter leaves the pending answer for the result filter.
-    private static readonly object DeclarationKey = new();
     // Conservative declared peak. Apple's spec table (§6.7) puts a 1080p H.264
     // 1fps I-frame variant around 580 kbps; 480p / 720p land much lower.
     // Declaring 1 Mbps comfortably covers any segment peak our encoder produces
@@ -95,50 +93,6 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
         _libraryManager = libraryManager;
         _cache = cache;
         _logger = logger;
-    }
-
-    /// <summary>
-    /// Before Jellyfin's main.m3u8 action runs: if its playlist is going to be
-    /// wrapped, start asking Jellyfin what the stream will be (see
-    /// <see cref="StartAskingJellyfin"/>) so that the answer is worked out
-    /// while the action itself runs, not after it. The result filter below
-    /// picks the pending answer up.
-    /// </summary>
-    public Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
-    {
-        var http = context.HttpContext;
-        try
-        {
-            var path = http.Request.Path.Value;
-            if (Plugin.Instance is not null
-                && Plugin.Instance.Configuration.Enabled
-                && !http.Items.ContainsKey(SubRequestKey)
-                && path is not null
-                && path.EndsWith("/main.m3u8", StringComparison.OrdinalIgnoreCase)
-                && path.StartsWith("/Videos/", StringComparison.OrdinalIgnoreCase)
-                && HttpMethods.IsGet(http.Request.Method)
-                && !http.Request.Query.ContainsKey(SkipMarker)
-                && TryExtractItemId(path, out var itemId))
-            {
-                var session = http.Request.Query["PlaySessionId"].FirstOrDefault();
-                if (string.IsNullOrEmpty(session) || !MasterSeenSessions.ContainsKey(session))
-                {
-                    var played = _cache.ResolvePlayedItem(itemId, http.Request.Query["MediaSourceId"].ToString());
-                    // PrepareTranscodeFolder: see its comment — without it the
-                    // two computations can collide on Jellyfin's marker file
-                    // right after a server start, failing the real request.
-                    http.Items[DeclarationKey] = CanWrap(itemId, played) && _cache.PrepareTranscodeFolder()
-                        ? StartAskingJellyfin(http, itemId)
-                        : Task.FromResult<StreamDeclaration?>(null);
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "[NativeTrickplay] injector: could not prepare the wrap, main.m3u8 will pass through");
-            http.Items[DeclarationKey] = Task.FromResult<StreamDeclaration?>(null);
-        }
-        return next();
     }
 
     public async Task OnResultExecutionAsync(ResultExecutingContext context, ResultExecutionDelegate next)
@@ -177,44 +131,45 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
             ?? http.Request.Query["playSessionId"].FirstOrDefault();
         SweepStaleSessionsIfDue();
 
-        // The version being played owns the trickplay asset; the route id
-        // stays in every URL we emit so nothing changes for the client.
-        var played = _cache.ResolvePlayedItem(itemId, http.Request.Query["MediaSourceId"].ToString());
-
-        // For main.m3u8: decide passthrough vs wrap based on whether the
-        // master path was already taken. If we don't have a session id,
-        // err on the side of the wrap (matches pre-1.1.43 behavior for
-        // unknown clients).
-        bool wrapMain = false;
-        if (isMain)
+        // main.m3u8 of a session whose master.m3u8 was already augmented:
+        // nothing to do, and nothing to look up.
+        if (isMain
+            && !string.IsNullOrEmpty(playSessionId)
+            && MasterSeenSessions.ContainsKey(playSessionId))
         {
-            if (!string.IsNullOrEmpty(playSessionId)
-                && MasterSeenSessions.ContainsKey(playSessionId))
-            {
-                _logger.LogDebug(
-                    "[NativeTrickplay] injector: main.m3u8 for {ItemId} session={Session} — master already injected, passing through",
-                    itemId, playSessionId);
-                await next().ConfigureAwait(false);
-                return;
-            }
-            wrapMain = true;
+            _logger.LogDebug(
+                "[NativeTrickplay] injector: main.m3u8 for {ItemId} session={Session} — master already injected, passing through",
+                itemId, playSessionId);
+            await next().ConfigureAwait(false);
+            return;
         }
 
-        // A wrap needs Jellyfin's own description of the stream. The action
-        // filter above started asking for it before the action ran. Nothing
-        // to wrap (HDR item, cold cache, or no answer coming): let the
-        // response through without buffering it.
-        Task<StreamDeclaration?>? declaredTask = null;
-        if (wrapMain)
+        // Everything the plugin looks up itself happens inside this block and
+        // fails open: a library or database hiccup here must never turn
+        // Jellyfin's own, successful playlist into an error. Jellyfin's
+        // result (next) is executed outside it.
+        BaseItem? played;
+        bool wrapMain = false;
+        try
         {
-            declaredTask = http.Items.TryGetValue(DeclarationKey, out var pending)
-                ? pending as Task<StreamDeclaration?>
-                : (CanWrap(itemId, played) && _cache.PrepareTranscodeFolder() ? StartAskingJellyfin(http, itemId) : null);
-            if (declaredTask is null || (declaredTask.IsCompletedSuccessfully && declaredTask.Result is null))
-            {
-                await next().ConfigureAwait(false);
-                return;
-            }
+            // The version being played owns the trickplay asset; the route id
+            // stays in every URL we emit so nothing changes for the client.
+            played = _cache.ResolvePlayedItem(itemId, http.Request.Query["MediaSourceId"].ToString());
+            // main.m3u8 fetched directly (no master for this session): wrap,
+            // if this item can be wrapped at all. Otherwise the response is
+            // not even buffered.
+            wrapMain = isMain && CanWrap(itemId, played, http.Request.Query);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "[NativeTrickplay] injector: lookup failed for {ItemId}, passing the playlist through", itemId);
+            await next().ConfigureAwait(false);
+            return;
+        }
+        if (isMain && !wrapMain)
+        {
+            await next().ConfigureAwait(false);
+            return;
         }
 
         _logger.LogDebug(
@@ -286,9 +241,11 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
                     "[NativeTrickplay] injector: appended I-FRAME variant to master.m3u8 for {ItemId} session={Session} ({Bytes}B → {NewBytes}B)",
                     itemId, playSessionId ?? "(none)", bodyText.Length, transformed.Length);
             }
-            else if (declaredTask is not null && played is not null && isMediaContent)
+            else if (wrapMain && played is not null && isMediaContent)
             {
-                var wrapped = await TryWrapAsMasterAsync(itemId, played, http.Request, declaredTask).ConfigureAwait(false);
+                // Jellyfin's own action has finished. Only now is its second,
+                // internal computation started — never beside the real one.
+                var wrapped = await TryWrapAsMasterAsync(itemId, played, http).ConfigureAwait(false);
                 if (wrapped is null)
                 {
                     _logger.LogDebug(
@@ -441,11 +398,34 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
     /// Whether a main.m3u8 for this item can be wrapped at all: SDR source and
     /// a ready trickplay asset. Checked before the action runs.
     /// </summary>
-    private bool CanWrap(Guid itemId, BaseItem? played)
+    internal bool CanWrap(Guid itemId, BaseItem? played, IQueryCollection query)
     {
         if (played is null)
         {
             _logger.LogDebug("[NativeTrickplay] CanWrap: item {ItemId} not in library", itemId);
+            return false;
+        }
+
+        // Live streams and sources Jellyfin has to open (channels, remote or
+        // .strm items): computing their stream state a second time can open
+        // or close a shared live stream. They are not wrapped. (A recording
+        // still being written never has a valid entry: its file keeps
+        // changing.)
+        if (query.ContainsKey("LiveStreamId")
+            || played.SourceType != SourceType.Library
+            || played.IsShortcut
+            || played.PathProtocol is not MediaBrowser.Model.MediaInfo.MediaProtocol.File)
+        {
+            _logger.LogDebug("[NativeTrickplay] CanWrap: {ItemId} is a live or dynamic source — pass-through", itemId);
+            return false;
+        }
+
+        // No MediaSourceId on a title with several versions: which file is
+        // played is then Jellyfin's choice (10.11 takes the widest, 12 the
+        // requested item), and the wrap would have to guess the same way.
+        if (!Guid.TryParse(query["MediaSourceId"].ToString(), out _) && played.GetMediaSources(false).Count > 1)
+        {
+            _logger.LogDebug("[NativeTrickplay] CanWrap: {ItemId} has several versions and the request names none — pass-through", itemId);
             return false;
         }
 
@@ -493,9 +473,9 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
     /// then passes main.m3u8 through unchanged. A wrong declaration breaks
     /// playback; a missing one only costs the thumbnails.
     /// </summary>
-    private async Task<string?> TryWrapAsMasterAsync(
-        Guid itemId, BaseItem played, HttpRequest req, Task<StreamDeclaration?> declaredTask)
+    private async Task<string?> TryWrapAsMasterAsync(Guid itemId, BaseItem played, HttpContext http)
     {
+        var req = http.Request;
         // What will main.m3u8 deliver? Ask Jellyfin. Whether it copies or
         // transcodes, to which codec, profile, level and size, and which
         // audio track, depends on the request (bit-rate and size limits, the
@@ -508,7 +488,7 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
         StreamDeclaration? declared = null;
         try
         {
-            declared = await declaredTask.WaitAsync(AskGrace).ConfigureAwait(false);
+            declared = await AskJellyfinAsync(http, itemId).ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
@@ -603,37 +583,48 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
         return sb.ToString();
     }
 
-    /// <summary>
-    /// How long a wrap still waits for Jellyfin's declaration once the
-    /// main.m3u8 action itself has finished. The two run side by side and
-    /// take about as long as each other (seconds, right after a server
-    /// start), so the wait is measured from the action's end, not its start.
-    /// </summary>
-    private static readonly TimeSpan AskGrace = TimeSpan.FromSeconds(2);
+    /// <summary>How long a wrap waits for Jellyfin's declaration before passing through.</summary>
+    private static readonly TimeSpan AskTimeout = TimeSpan.FromSeconds(2);
+
+    // Internal computations still running. One that outlives its timeout
+    // cannot be cancelled (Jellyfin creates its own token), so when a slow
+    // database or media provider leaves several behind, new ones are not
+    // started: those requests pass through.
+    private static int _asking;
+    private const int MaxAsking = 4;
 
     /// <summary>
-    /// Starts Jellyfin's own <c>GET /Videos/{id}/master.m3u8</c> action for the
-    /// current request, in process, and yields what its first variant
-    /// declares. No HTTP hop and no ffmpeg (the master action only computes
-    /// the stream state). It runs beside the real main.m3u8 action (it is
-    /// started from the action filter, before that action), on a stand-in
-    /// HttpContext with its own service scope, so the two share nothing
-    /// mutable and the real response is untouched. Any surprise —
-    /// action not found, non-200, unparsable, too slow — yields null.
+    /// Runs Jellyfin's own <c>GET /Videos/{id}/master.m3u8</c> action for the
+    /// current request, in process, and returns what its first variant
+    /// declares. Called after the real main.m3u8 action has finished, so the
+    /// two never run side by side (they once collided on a file Jellyfin
+    /// creates on first use, and the real request failed). No HTTP hop, no
+    /// ffmpeg (the master action only computes the stream state). It gets a
+    /// stand-in HttpContext with its own service scope, and runs with the
+    /// execution-context flow suppressed so that IHttpContextAccessor shows
+    /// it the stand-in and the real request's is left alone. Anything
+    /// unexpected — action not found, non-200, unparsable — yields null;
+    /// slower than <see cref="AskTimeout"/> throws TimeoutException.
     /// </summary>
-    private Task<StreamDeclaration?> StartAskingJellyfin(HttpContext http, Guid itemId)
+    private async Task<StreamDeclaration?> AskJellyfinAsync(HttpContext http, Guid itemId)
     {
+        var services = http.RequestServices;
+        var action = services.GetService<IActionDescriptorCollectionProvider>()?.ActionDescriptors.Items
+            .OfType<ControllerActionDescriptor>()
+            .FirstOrDefault(d => d.ActionName == "GetMasterHlsVideoPlaylist" && d.ControllerName == "DynamicHls");
+        var scopes = services.GetService<IServiceScopeFactory>();
+        if (action is null || scopes is null) return null;
+
+        if (Interlocked.Increment(ref _asking) > MaxAsking)
+        {
+            Interlocked.Decrement(ref _asking);
+            _logger.LogWarning("[NativeTrickplay] too many stream declarations still pending — passing main.m3u8 through for {ItemId}", itemId);
+            return null;
+        }
+
+        Task<StreamDeclaration?> work;
         try
         {
-            var services = http.RequestServices;
-            var action = services.GetService<IActionDescriptorCollectionProvider>()?.ActionDescriptors.Items
-                .OfType<ControllerActionDescriptor>()
-                .FirstOrDefault(d => d.ActionName == "GetMasterHlsVideoPlaylist" && d.ControllerName == "DynamicHls");
-            var scopes = services.GetService<IServiceScopeFactory>();
-            if (action is null || scopes is null) return Task.FromResult<StreamDeclaration?>(null);
-
-            // Everything is copied from the real request here, on its own
-            // thread, before the two actions run side by side.
             var sub = new DefaultHttpContext { User = http.User };
             sub.Items[SubRequestKey] = true;
             sub.Request.Method = HttpMethods.Get;
@@ -641,10 +632,7 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
             sub.Request.Host = http.Request.Host;
             sub.Request.PathBase = http.Request.PathBase;
             sub.Request.Path = $"/Videos/{itemId:N}/master.m3u8";
-            // master.m3u8 requires MediaSourceId; main.m3u8 does not.
-            sub.Request.QueryString = http.Request.Query.ContainsKey("MediaSourceId")
-                ? http.Request.QueryString
-                : http.Request.QueryString.Add("MediaSourceId", itemId.ToString("N"));
+            sub.Request.QueryString = http.Request.QueryString;
             foreach (var header in http.Request.Headers) sub.Request.Headers[header.Key] = header.Value;
             sub.Connection.RemoteIpAddress = http.Connection.RemoteIpAddress;
 
@@ -652,25 +640,24 @@ public sealed class MasterPlaylistInjector : IAsyncResultFilter, IAsyncActionFil
             foreach (var kv in action.RouteValues) routeData.Values[kv.Key] = kv.Value;
             routeData.Values["itemId"] = itemId.ToString("N");
 
-            // Jellyfin's helpers find "the current request" through
-            // IHttpContextAccessor, an async-local. Starting the work with
-            // the flow suppressed gives it an empty one to fill with the
-            // stand-in, instead of sharing (and clearing) the real request's.
-            Task<StreamDeclaration?> work;
             using (ExecutionContext.SuppressFlow())
             {
-                work = Task.Run(() => AskJellyfinAsync(scopes, sub, routeData, action, itemId));
+                work = Task.Run(() => RunMasterActionAsync(scopes, sub, routeData, action, itemId));
             }
-            return work;
         }
-        catch (Exception ex)
+        catch
         {
-            _logger.LogWarning(ex, "[NativeTrickplay] asking Jellyfin for the stream declaration failed for {ItemId}", itemId);
-            return Task.FromResult<StreamDeclaration?>(null);
+            Interlocked.Decrement(ref _asking);
+            throw;
         }
+
+        _ = work.ContinueWith(
+            _ => Interlocked.Decrement(ref _asking),
+            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return await work.WaitAsync(AskTimeout).ConfigureAwait(false);
     }
 
-    private async Task<StreamDeclaration?> AskJellyfinAsync(
+    private async Task<StreamDeclaration?> RunMasterActionAsync(
         IServiceScopeFactory scopes, DefaultHttpContext sub, RouteData routeData, ControllerActionDescriptor action, Guid itemId)
     {
         try

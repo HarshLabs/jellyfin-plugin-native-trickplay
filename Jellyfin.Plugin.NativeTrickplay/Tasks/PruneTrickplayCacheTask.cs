@@ -76,6 +76,7 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
         // that genuinely match nothing are then eligible for phase 1
         // deletion. Without this ordering, the first scheduled run after a
         // reinstall would silently delete the user's entire cache.
+        _cache.KeepOutOfJellyfinCacheCleanup();
         var reclaimed = _cache.ReclaimOrphans();
         if (reclaimed.Orphans > 0)
         {
@@ -115,6 +116,12 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
         // TryEvict is in-flight-aware (it skips items currently being
         // encoded), so concurrent regeneration is safe.
         var suspect = new List<CacheEntry>();
+        // Entries a safeguard has decided to keep in this run: unreadable
+        // ones, a mass change, orphans inside their grace period. The age and
+        // size phases below must not delete them either — otherwise the
+        // safeguard only chooses which phase does the deleting. A size cap
+        // can therefore be exceeded until they are resolved.
+        var protectedIds = new HashSet<Guid>();
         for (int i = 0; i < snapshot.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -126,7 +133,17 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
 
             var state = _cache.GetCacheState(entry.ItemId);
             if (state == CacheState.Valid) continue;
-            if (state is CacheState.SourceChanged or CacheState.Corrupt)
+            if (state == CacheState.Unknown)
+            {
+                // Could not be read (permissions, I/O error). Nothing is
+                // known about it; it is never deleted on that basis.
+                protectedIds.Add(entry.ItemId);
+                continue;
+            }
+            // Replaced-looking, damaged, or an entry with some of its files
+            // gone (a half-restored cache): judged together, below.
+            if (state is CacheState.SourceChanged or CacheState.Corrupt
+                || (state == CacheState.Missing && _cache.HasAssetFiles(entry)))
             {
                 suspect.Add(entry);
                 continue;
@@ -158,6 +175,7 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
                 + "usually means the storage changed, not the films. They are rebuilt as their items are played; "
                 + "to rebuild them all now, use Generate on the plugin page.",
                 suspect.Count, snapshot.Count);
+            foreach (var entry in suspect) protectedIds.Add(entry.ItemId);
         }
         else
         {
@@ -195,6 +213,7 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
                     if (_cache.OrphanedSince(entry) > graceCutoff)
                     {
                         waiting++;
+                        protectedIds.Add(entry.ItemId);
                     }
                     else if (_cache.TryEvict(entry.ItemId))
                     {
@@ -226,7 +245,7 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
                 processed++;
                 progress.Report(33 + 33.0 * processed / snapshot.Count);
 
-                if (evicted.Contains(entry.ItemId)) continue;
+                if (evicted.Contains(entry.ItemId) || protectedIds.Contains(entry.ItemId)) continue;
                 if (entry.LastAccessUtc >= cutoff) continue;
                 if (_cache.TryEvict(entry.ItemId))
                 {
@@ -255,7 +274,7 @@ public sealed class PruneTrickplayCacheTask : IScheduledTask
             if (remainingBytes > capBytes)
             {
                 var lru = snapshot
-                    .Where(e => !evicted.Contains(e.ItemId))
+                    .Where(e => !evicted.Contains(e.ItemId) && !protectedIds.Contains(e.ItemId))
                     .OrderBy(e => e.LastAccessUtc)
                     .ToList();
                 int processed = 0;

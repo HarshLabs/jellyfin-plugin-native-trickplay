@@ -23,7 +23,7 @@ Each item gets a directory under the cache root:
 ├── iframe.m3u8         ← the HLS I-frame playlist (byte-range references into iframe.m4s)
 ├── .source-mtime       ← stamp:  "<source mtime ticks>:<encoder tag>"
 ├── .source-path        ← the source file's path (used to relink after a reinstall)
-└── .last-served        ← its modification time = when a client was last given this entry
+└── .last-served        ← when a client was last given this entry (UTC ticks, as text)
 ```
 
 A cache entry is **valid** when the playlist, segment file and stamp exist,
@@ -431,6 +431,19 @@ each gated independently:
 4. **Phase 3 — Size cap** (`MaxCacheGigabytes`, default `0` / disabled):
    evicts the least recently served entries until total size is under the cap.
 
+Entries a safeguard keeps (unreadable entries, a mass change, orphans inside
+their 7 days) are also skipped by phases 2 and 3; a size cap can be exceeded
+until they are resolved. An entry that cannot be read (permission or I/O
+error) is never deleted for that reason.
+
+**Jellyfin's own cache cleanup.** Jellyfin's "Clean Cache Directory" task
+deletes every file under its cache folder that was not modified for 30 days,
+and the default location of this cache is inside that folder. The plugin's
+daily tasks and its startup scan therefore give every cache file a fresh
+modification time once it is a week old. If you disable both scheduled tasks
+and never restart Jellyfin for a month, set a **Cache directory** outside
+Jellyfin's cache folder.
+
 "Served" is the plugin's own `.last-served` marker, written when a client
 fetches the entry's playlist. File access times are not used (they are
 unreliable in both directions). An entry created by a version before 1.1.56
@@ -456,13 +469,18 @@ Two endpoints are intercepted; everything else passes through untouched:
   the response as a synthetic master with one STREAM-INF (the original
   media playlist) + one I-FRAME-STREAM-INF. CODECS, RESOLUTION and
   FRAME-RATE of that STREAM-INF are taken from Jellyfin's own master
-  playlist for the same request (its action is run in-process: no extra
-  HTTP request, no ffmpeg), so they describe what Jellyfin will deliver
+  playlist for the same request (its action is run in-process, after
+  Jellyfin's own main.m3u8 action has finished: no extra HTTP request, no
+  ffmpeg), so they describe what Jellyfin will deliver
   whether it copies or transcodes and whichever audio track is selected.
   If that cannot be obtained the playlist is passed through unchanged.
   One refinement: Jellyfin prints H.264 High 10 (and 4:2:2, 4:4:4) as
   Constrained Baseline; for a copied stream the exact profile is declared
   instead (`avc1.6E…`), as 1.1.55 did.
+
+Not wrapped (passed through unchanged): HDR/DV items, items without a ready
+entry, live streams and remote/.strm sources, and a request without
+`MediaSourceId` for a title that has several versions.
 
 The asset follows the **version being played**: a request with
 `MediaSourceId` naming an alternate version uses that version's own entry.
